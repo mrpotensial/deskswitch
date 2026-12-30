@@ -279,17 +279,29 @@ fn compute_pill_layout(s: &Settings, dpi: u32) -> PillLayout {
     PillLayout { win_w, win_h, pill, prev, center, next, sc }
 }
 
-fn hit_pill(l: &PillLayout, x: i32, y: i32) -> Zone {
+fn hit_pill(l: &PillLayout, orientation: Orientation, show_arrows: bool, x: i32, y: i32) -> Zone {
     let fx = x as f32;
     let fy = y as f32;
-    if l.prev.contains(fx, fy) {
+    if !l.pill.contains(fx, fy) {
+        return Zone::None;
+    }
+    if !show_arrows {
+        return Zone::Center;
+    }
+    if orientation == Orientation::Horizontal {
+        if fx < l.center.x {
+            Zone::Prev
+        } else if fx >= l.center.x + l.center.w {
+            Zone::Next
+        } else {
+            Zone::Center
+        }
+    } else if fy < l.center.y {
         Zone::Prev
-    } else if l.center.contains(fx, fy) {
-        Zone::Center
-    } else if l.next.contains(fx, fy) {
+    } else if fy >= l.center.y + l.center.h {
         Zone::Next
     } else {
-        Zone::None
+        Zone::Center
     }
 }
 
@@ -388,6 +400,10 @@ fn render_pill(st: &AppState, move_to: Option<(i32, i32)>) {
             px(1.0, st.dpi, 1.0).max(1.0),
             argb_rgb(br_a, border_col),
         );
+    } else {
+        // Keep a 1/255 alpha hit-test surface so empty space around the chevrons and badge
+        // remains hoverable and clickable even when the visible background is turned off.
+        surf.fill_round_rect(l.pill.x, l.pill.y, l.pill.w, l.pill.h, radius, argb(1, 0, 0, 0));
     }
 
     let total = st.snapshot.items.len().max(1);
@@ -1911,7 +1927,7 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                         return;
                     }
                     let l = compute_pill_layout(&st.settings, st.dpi);
-                    let z = hit_pill(&l, x, y);
+                    let z = hit_pill(&l, st.settings.orientation, st.settings.show_arrows, x, y);
                     set_hand_cursor(z != Zone::None);
                     if z != st.hover {
                         st.hover = z;
@@ -1958,7 +1974,7 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 let Ok(mut b) = s.try_borrow_mut() else { return };
                 if let Some(st) = b.as_mut() {
                     let l = compute_pill_layout(&st.settings, st.dpi);
-                    st.pressed = hit_pill(&l, x, y);
+                    st.pressed = hit_pill(&l, st.settings.orientation, st.settings.show_arrows, x, y);
                     st.dragging = !st.settings.lock_position;
                     st.drag_moved = false;
                     let _ = unsafe { GetCursorPos(&mut st.drag_start_cursor) };
