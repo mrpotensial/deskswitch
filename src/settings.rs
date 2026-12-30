@@ -44,6 +44,8 @@ pub struct Settings {
     pub show_background: bool,
     /// Keeps the pill above other topmost windows (such as the Dock).
     pub always_on_top: bool,
+    /// Disables Windows' desktop/window switch animations (`SPI_SETCLIENTAREAANIMATION`).
+    pub disable_animations: bool,
     pub orientation: Orientation,
     pub show_number: bool,
     pub show_arrows: bool,
@@ -73,6 +75,7 @@ impl Default for Settings {
             opacity: 97,
             show_background: true,
             always_on_top: true,
+            disable_animations: false,
             orientation: Orientation::Horizontal,
             show_number: true,
             show_arrows: true,

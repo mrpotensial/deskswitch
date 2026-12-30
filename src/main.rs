@@ -14,13 +14,7 @@ use desktops::Snapshot;
 use gfx::{GdiplusSession, Surface, argb, argb_rgb, mix_rgb};
 use look::Palette;
 use settings::{Orientation, Settings};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
-    EndPaint, FF_DONTCARE, FW_SEMIBOLD, FillRect, HDC, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -30,19 +24,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, ES_AUTOHSCROLL, GetCursorPos, GetDlgItem, GetMessageW, GetSystemMetrics,
-    GetWindowRect, GetWindowTextW, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsWindow,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsWindow,
     KillTimer, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
     SM_CXSCREEN, SM_CYSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_STYLE,
-    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 const TIMER_POLL: usize = 1;
 const TIMER_DISMISS: usize = 2;
@@ -56,6 +48,9 @@ const MA_NOACTIVATE: isize = 3;
 const WA_INACTIVE: usize = 0;
 const VK_ESCAPE: usize = 0x1B;
 const VK_RETURN: usize = 0x0D;
+const VK_BACK: usize = 0x08;
+const VK_A: usize = 0x41;
+const VK_CONTROL: i32 = 0x11;
 const VK_LBUTTON: i32 = 0x01;
 const VK_RBUTTON: i32 = 0x02;
 const SHADOW_PAD_LOGICAL: f32 = 7.0;
@@ -64,10 +59,6 @@ const SCALE_MIN: f32 = 0.75;
 const SCALE_MAX: f32 = 1.60;
 const OPACITY_MIN: f32 = 20.0;
 const OPACITY_MAX: f32 = 100.0;
-
-const IDC_RENAME_EDIT: isize = 401;
-const IDC_RENAME_OK: isize = 402;
-const IDC_RENAME_CANCEL: isize = 403;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Zone {
@@ -96,6 +87,7 @@ enum OptHit {
     OpacitySlider,
     ShowBackground,
     AlwaysOnTop,
+    DisableAnimations,
     ShowNumber,
     ShowArrows,
     ToggleVertical,
@@ -149,9 +141,23 @@ struct AppState {
     prev_mouse_down: bool,
 }
 
+struct RenameState {
+    text: String,
+    select_all: bool,
+    hover_save: bool,
+    hover_cancel: bool,
+    palette: Palette,
+    dpi: u32,
+    pos: (i32, i32),
+    opacity: u8,
+    done: bool,
+    saved: bool,
+    badge: String,
+}
+
 thread_local! {
     static STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
-    static RENAME_RESULT: RefCell<Option<String>> = const { RefCell::new(None) };
+    static RENAME_STATE: RefCell<Option<RenameState>> = const { RefCell::new(None) };
 }
 
 fn now_ms() -> u64 {
@@ -731,6 +737,7 @@ struct OptionsLayout {
     div1: f32,
     show_bg: RectF,
     always_on_top: RectF,
+    disable_anim: RectF,
     show_number: RectF,
     show_arrows: RectF,
     vertical: RectF,
@@ -782,6 +789,7 @@ fn compute_options_layout(dpi: u32) -> OptionsLayout {
 
     let show_bg = next_row(&mut y);
     let always_on_top = next_row(&mut y);
+    let disable_anim = next_row(&mut y);
     let show_number = next_row(&mut y);
     let show_arrows = next_row(&mut y);
     let vertical = next_row(&mut y);
@@ -817,6 +825,7 @@ fn compute_options_layout(dpi: u32) -> OptionsLayout {
         div1,
         show_bg,
         always_on_top,
+        disable_anim,
         show_number,
         show_arrows,
         vertical,
@@ -842,6 +851,8 @@ fn hit_options(l: &OptionsLayout, x: i32, y: i32) -> OptHit {
         OptHit::ShowBackground
     } else if l.always_on_top.contains(fx, fy) {
         OptHit::AlwaysOnTop
+    } else if l.disable_anim.contains(fx, fy) {
+        OptHit::DisableAnimations
     } else if l.show_number.contains(fx, fy) {
         OptHit::ShowNumber
     } else if l.show_arrows.contains(fx, fy) {
@@ -1039,6 +1050,7 @@ fn render_options(st: &AppState) {
     draw_div(l.div1);
     draw_toggle(l.show_bg, "Show background", st.settings.show_background, OptHit::ShowBackground);
     draw_toggle(l.always_on_top, "Always on top", st.settings.always_on_top, OptHit::AlwaysOnTop);
+    draw_toggle(l.disable_anim, "Disable animations", st.settings.disable_animations, OptHit::DisableAnimations);
     draw_toggle(l.show_number, "Show desktop number", st.settings.show_number, OptHit::ShowNumber);
     draw_toggle(l.show_arrows, "Show prev/next arrows", st.settings.show_arrows, OptHit::ShowArrows);
     draw_toggle(l.vertical, "Vertical layout", st.settings.orientation == Orientation::Vertical, OptHit::ToggleVertical);
@@ -1322,8 +1334,181 @@ fn on_dismiss_timer() {
     do_hide(hide_opt, pill_hwnd, any_open);
 }
 
-unsafe fn show_rename_dialog(parent: HWND, current_name: &str) -> Option<String> {
-    RENAME_RESULT.with(|c| *c.borrow_mut() = None);
+struct RenameLayout {
+    win_w: i32,
+    win_h: i32,
+    card: RectF,
+    title: RectF,
+    input: RectF,
+    cancel_btn: RectF,
+    save_btn: RectF,
+}
+
+fn compute_rename_layout(dpi: u32) -> RenameLayout {
+    let sh = px(SHADOW_PAD_LOGICAL, dpi, 1.0).round();
+    let card_w = px(274.0, dpi, 1.0).round();
+    let pad = px(12.0, dpi, 1.0);
+    let inner_w = card_w - pad * 2.0;
+    let x = sh + pad;
+    let mut y = sh + px(11.0, dpi, 1.0);
+
+    let title = RectF { x, y, w: inner_w, h: px(20.0, dpi, 1.0) };
+    y += px(26.0, dpi, 1.0);
+
+    let input = RectF { x, y, w: inner_w, h: px(32.0, dpi, 1.0) };
+    y += px(42.0, dpi, 1.0);
+
+    let btn_w = px(72.0, dpi, 1.0);
+    let btn_h = px(28.0, dpi, 1.0);
+    let gap = px(7.0, dpi, 1.0);
+    let save_btn = RectF { x: x + inner_w - btn_w, y, w: btn_w, h: btn_h };
+    let cancel_btn = RectF { x: save_btn.x - gap - btn_w, y, w: btn_w, h: btn_h };
+    y += btn_h + pad;
+
+    let card_h = y - sh;
+    let card = RectF { x: sh, y: sh, w: card_w, h: card_h };
+    let win_w = (card_w + sh * 2.0).round() as i32;
+    let win_h = (card_h + sh * 2.0).round() as i32;
+    RenameLayout { win_w, win_h, card, title, input, cancel_btn, save_btn }
+}
+
+fn render_rename(hwnd: HWND, rs: &RenameState) {
+    let l = compute_rename_layout(rs.dpi);
+    let Some(surf) = Surface::new(l.win_w, l.win_h) else { return };
+    let pal = &rs.palette;
+    let r_card = px(12.0, rs.dpi, 1.0);
+    let r_ctrl = px(8.0, rs.dpi, 1.0);
+    let s1 = px(1.0, rs.dpi, 1.0).max(1.0);
+
+    surf.draw_shadow(l.card.x, l.card.y, l.card.w, l.card.h, r_card, pal.dark);
+    let card_a = scale_alpha(252, rs.opacity.max(70));
+    surf.fill_round_rect(l.card.x, l.card.y, l.card.w, l.card.h, r_card, argb_rgb(card_a, pal.card));
+    let border_col = if pal.dark { mix_rgb(pal.border, pal.text, 0.08) } else { pal.border };
+    surf.stroke_round_rect(l.card.x, l.card.y, l.card.w, l.card.h, r_card, s1, argb_rgb(235, border_col));
+
+    // Title + subtle current desktop badge
+    surf.draw_text_left(
+        "Rename desktop",
+        &pal.font,
+        px(12.2, rs.dpi, 1.0),
+        true,
+        l.title.x + px(1.0, rs.dpi, 1.0),
+        l.title.y,
+        l.title.w - px(62.0, rs.dpi, 1.0),
+        l.title.h,
+        argb_rgb(255, pal.text),
+    );
+    surf.draw_text_center(
+        &rs.badge,
+        &pal.font,
+        px(10.5, rs.dpi, 1.0),
+        false,
+        l.title.x + l.title.w - px(62.0, rs.dpi, 1.0),
+        l.title.y,
+        px(62.0, rs.dpi, 1.0),
+        l.title.h,
+        argb_rgb(205, pal.muted),
+    );
+
+    // Custom rounded input field with accent focus border
+    let input_bg = mix_rgb(pal.card, pal.text, if pal.dark { 0.06 } else { 0.03 });
+    surf.fill_round_rect(l.input.x, l.input.y, l.input.w, l.input.h, r_ctrl, argb_rgb(250, input_bg));
+    surf.stroke_round_rect(
+        l.input.x,
+        l.input.y,
+        l.input.w,
+        l.input.h,
+        r_ctrl,
+        px(1.3, rs.dpi, 1.0).max(1.2),
+        argb_rgb(225, pal.accent),
+    );
+
+    let text_x = l.input.x + px(10.0, rs.dpi, 1.0);
+    let text_w = l.input.w - px(20.0, rs.dpi, 1.0);
+    let display = if rs.text.is_empty() { "Desktop name…" } else { &rs.text };
+    let text_col = if rs.text.is_empty() {
+        argb_rgb(155, pal.muted)
+    } else {
+        argb_rgb(255, pal.text)
+    };
+
+    if rs.select_all && !rs.text.is_empty() {
+        // Highlight bar when text is selected-all so typing immediately replaces it
+        let approx_w = ((rs.text.chars().count() as f32) * px(6.4, rs.dpi, 1.0)).min(text_w);
+        surf.fill_round_rect(
+            text_x - px(2.0, rs.dpi, 1.0),
+            l.input.y + px(5.5, rs.dpi, 1.0),
+            approx_w + px(4.0, rs.dpi, 1.0),
+            l.input.h - px(11.0, rs.dpi, 1.0),
+            px(4.0, rs.dpi, 1.0),
+            argb_rgb(if pal.dark { 95 } else { 65 }, pal.accent),
+        );
+    }
+
+    surf.draw_text_left(
+        display,
+        &pal.font,
+        px(12.2, rs.dpi, 1.0),
+        false,
+        text_x,
+        l.input.y,
+        text_w,
+        l.input.h,
+        text_col,
+    );
+
+    // Subtle Cancel button
+    let cancel_bg = if rs.hover_cancel {
+        mix_rgb(pal.hover, pal.text, if pal.dark { 0.05 } else { 0.02 })
+    } else {
+        mix_rgb(pal.card, pal.text, if pal.dark { 0.045 } else { 0.03 })
+    };
+    surf.fill_round_rect(l.cancel_btn.x, l.cancel_btn.y, l.cancel_btn.w, l.cancel_btn.h, r_ctrl, argb_rgb(245, cancel_bg));
+    surf.stroke_round_rect(l.cancel_btn.x, l.cancel_btn.y, l.cancel_btn.w, l.cancel_btn.h, r_ctrl, s1, argb_rgb(if pal.dark { 95 } else { 145 }, pal.border));
+    surf.draw_text_center(
+        "Cancel",
+        &pal.font,
+        px(11.5, rs.dpi, 1.0),
+        false,
+        l.cancel_btn.x,
+        l.cancel_btn.y,
+        l.cancel_btn.w,
+        l.cancel_btn.h,
+        argb_rgb(245, pal.text),
+    );
+
+    // Accent Save button
+    let save_col = if rs.hover_save {
+        mix_rgb(pal.accent, pal.text, if pal.dark { 0.14 } else { 0.08 })
+    } else {
+        pal.accent
+    };
+    surf.fill_round_rect(l.save_btn.x, l.save_btn.y, l.save_btn.w, l.save_btn.h, r_ctrl, argb_rgb(255, save_col));
+    surf.draw_text_center(
+        "Save",
+        &pal.font,
+        px(11.5, rs.dpi, 1.0),
+        true,
+        l.save_btn.x,
+        l.save_btn.y,
+        l.save_btn.w,
+        l.save_btn.h,
+        argb_rgb(255, pal.accent_text),
+    );
+
+    surf.present(hwnd, rs.pos.0, rs.pos.1);
+}
+
+unsafe fn show_rename_dialog(parent: HWND, current_name: &str, badge: &str) -> Option<String> {
+    let (palette, dpi, opacity) = STATE.with(|s| {
+        s.try_borrow()
+            .ok()
+            .and_then(|b| {
+                b.as_ref().map(|a| (a.palette.clone(), a.dpi, a.settings.effective_opacity()))
+            })
+            .unwrap_or_else(|| (Palette::dark_default(), 96, 97))
+    });
+
     let hinst = unsafe { GetModuleHandleW(None).ok()? };
     let class = w!("DeskSwitchRename");
     let wc = WNDCLASSW {
@@ -1335,22 +1520,21 @@ unsafe fn show_rename_dialog(parent: HWND, current_name: &str) -> Option<String>
     };
     unsafe { RegisterClassW(&wc) };
 
+    let l = compute_rename_layout(dpi);
     let mut wr = RECT::default();
     let _ = unsafe { GetWindowRect(parent, &mut wr) };
-    let dlg_w = 276;
-    let dlg_h = 112;
-    let (x, y) = clamp_to_screen(wr.left, wr.top - dlg_h - 6, dlg_w, dlg_h);
+    let pos = clamp_to_screen(wr.left, wr.top - l.win_h + px_i(SHADOW_PAD_LOGICAL, dpi, 1.0) - 2, l.win_w, l.win_h);
 
     let dlg = unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class,
             w!("Rename desktop"),
-            WS_POPUP | WS_BORDER | WS_VISIBLE,
-            x,
-            y,
-            dlg_w,
-            dlg_h,
+            WS_POPUP,
+            pos.0,
+            pos.1,
+            l.win_w,
+            l.win_h,
             Some(parent),
             None,
             Some(hinst.into()),
@@ -1359,200 +1543,153 @@ unsafe fn show_rename_dialog(parent: HWND, current_name: &str) -> Option<String>
         .ok()?
     };
 
-    let init_w = to_wide(current_name);
-    let edit = unsafe {
-        CreateWindowExW(
-            Default::default(),
-            w!("EDIT"),
-            PCWSTR(init_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            14,
-            34,
-            dlg_w - 28,
-            26,
-            Some(dlg),
-            Some(HMENU(IDC_RENAME_EDIT as *mut _)),
-            Some(hinst.into()),
-            None,
-        )
-        .ok()?
+    let rs = RenameState {
+        text: current_name.to_string(),
+        select_all: true,
+        hover_save: false,
+        hover_cancel: false,
+        palette,
+        dpi,
+        pos,
+        opacity,
+        done: false,
+        saved: false,
+        badge: badge.to_string(),
     };
-    let font_name = to_wide("Segoe UI");
-    let font = unsafe {
-        CreateFontW(
-            -13,
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            PCWSTR(font_name.as_ptr()),
-        )
-    };
-    unsafe {
-        let _ = SendMessageW(edit, 0x0030, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-    }
-
-    let ok_btn = unsafe {
-        CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            w!("Save"),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-            dlg_w - 166,
-            70,
-            72,
-            28,
-            Some(dlg),
-            Some(HMENU(IDC_RENAME_OK as *mut _)),
-            Some(hinst.into()),
-            None,
-        )
-        .ok()
-    };
-    let cancel_btn = unsafe {
-        CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            w!("Cancel"),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            dlg_w - 86,
-            70,
-            72,
-            28,
-            Some(dlg),
-            Some(HMENU(IDC_RENAME_CANCEL as *mut _)),
-            Some(hinst.into()),
-            None,
-        )
-        .ok()
-    };
-    if let Some(b) = ok_btn {
-        unsafe { let _ = SendMessageW(b, 0x0030, Some(WPARAM(font.0 as usize)), Some(LPARAM(1))); }
-    }
-    if let Some(b) = cancel_btn {
-        unsafe { let _ = SendMessageW(b, 0x0030, Some(WPARAM(font.0 as usize)), Some(LPARAM(1))); }
-    }
+    render_rename(dlg, &rs);
+    RENAME_STATE.with(|c| *c.borrow_mut() = Some(rs));
 
     unsafe {
+        let _ = ShowWindow(dlg, SW_SHOW);
         let _ = SetForegroundWindow(dlg);
-        let _ = SetFocus(Some(edit));
-        let _ = SendMessageW(edit, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+        let _ = SetFocus(Some(dlg));
     }
 
     let mut msg = MSG::default();
     while unsafe { IsWindow(Some(dlg)).as_bool() } {
+        let finished = RENAME_STATE.with(|c| c.borrow().as_ref().is_some_and(|r| r.done));
+        if finished {
+            let _ = unsafe { DestroyWindow(dlg) };
+            break;
+        }
         if unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
-            if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE {
-                let _ = unsafe { DestroyWindow(dlg) };
-                break;
-            }
-            if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN {
-                let _ = unsafe { SendMessageW(dlg, WM_COMMAND, Some(WPARAM(IDC_RENAME_OK as usize)), Some(LPARAM(0))) };
-                continue;
-            }
             let _ = unsafe { TranslateMessage(&msg) };
             unsafe { DispatchMessageW(&msg) };
         } else {
-            std::thread::sleep(Duration::from_millis(12));
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
-    unsafe { let _ = DeleteObject(font.into()); }
-    RENAME_RESULT.with(|c| c.borrow_mut().take())
+
+    RENAME_STATE.with(|c| {
+        c.borrow_mut()
+            .take()
+            .and_then(|r| if r.saved { Some(r.text) } else { None })
+    })
 }
 
 unsafe extern "system" fn rename_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            let pal = STATE.with(|s| {
-                s.try_borrow()
-                    .ok()
-                    .and_then(|b| b.as_ref().map(|a| a.palette.clone()))
-                    .unwrap_or_else(Palette::dark_default)
-            });
-            let brush = unsafe { CreateSolidBrush(COLORREF(pal.card.colorref())) };
-            let _ = unsafe { FillRect(hdc, &ps.rcPaint, brush) };
-            let _ = unsafe { DeleteObject(brush.into()) };
-
-            let font_w = to_wide(&pal.font);
-            let font = unsafe {
-                CreateFontW(
-                    -13,
-                    0,
-                    0,
-                    0,
-                    FW_SEMIBOLD.0 as i32,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    CLEARTYPE_QUALITY,
-                    (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-                    PCWSTR(font_w.as_ptr()),
-                )
-            };
-            unsafe {
-                let old = SelectObject(hdc, font.into());
-                SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, COLORREF(pal.text.colorref()));
-                let mut title = to_wide("Rename current desktop");
-                let len = title.len() - 1;
-                let mut r = RECT { left: 14, top: 8, right: 260, bottom: 28 };
-                let _ = DrawTextW(hdc, &mut title[..len], &mut r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                SelectObject(hdc, old);
-                let _ = DeleteObject(font.into());
+        WM_ACTIVATE => {
+            if (wp.0 & 0xFFFF) == WA_INACTIVE {
+                RENAME_STATE.with(|c| {
+                    if let Some(rs) = c.borrow_mut().as_mut() {
+                        rs.done = true;
+                    }
+                });
             }
-
-            let _ = unsafe { EndPaint(hwnd, &ps) };
             LRESULT(0)
         }
-        WM_CTLCOLOREDIT => {
-            let hdc = HDC(wp.0 as *mut _);
-            let pal = STATE.with(|s| {
-                s.try_borrow()
-                    .ok()
-                    .and_then(|b| b.as_ref().map(|a| a.palette.clone()))
-                    .unwrap_or_else(Palette::dark_default)
-            });
-            let edit_bg = mix_rgb(pal.card, pal.text, if pal.dark { 0.06 } else { 0.04 });
-            unsafe {
-                SetTextColor(hdc, COLORREF(pal.text.colorref()));
-                SetBkColor(hdc, COLORREF(edit_bg.colorref()));
-                let brush = CreateSolidBrush(COLORREF(edit_bg.colorref()));
-                LRESULT(brush.0 as isize)
-            }
-        }
-        WM_COMMAND => {
-            let id = (wp.0 & 0xFFFF) as isize;
-            if id == IDC_RENAME_OK {
-                if let Ok(edit) = unsafe { GetDlgItem(Some(hwnd), IDC_RENAME_EDIT as i32) } {
-                    let mut buf = [0u16; 128];
-                    let n = unsafe { GetWindowTextW(edit, &mut buf) };
-                    let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-                    RENAME_RESULT.with(|c| *c.borrow_mut() = Some(text));
+        WM_KEYDOWN => {
+            let ctrl = unsafe { ((GetAsyncKeyState(VK_CONTROL) as u16) & 0x8000) != 0 };
+            RENAME_STATE.with(|c| {
+                let mut b = c.borrow_mut();
+                let Some(rs) = b.as_mut() else { return };
+                match wp.0 {
+                    VK_ESCAPE => rs.done = true,
+                    VK_RETURN => {
+                        rs.saved = true;
+                        rs.done = true;
+                    }
+                    VK_A if ctrl => {
+                        rs.select_all = true;
+                        render_rename(hwnd, rs);
+                    }
+                    VK_BACK => {
+                        if rs.select_all {
+                            rs.text.clear();
+                            rs.select_all = false;
+                        } else {
+                            rs.text.pop();
+                        }
+                        render_rename(hwnd, rs);
+                    }
+                    _ => {}
                 }
-                let _ = unsafe { DestroyWindow(hwnd) };
-                return LRESULT(0);
+            });
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let code = wp.0 as u32;
+            if code >= 0x20 && code != 0x7F
+                && let Some(ch) = char::from_u32(code)
+            {
+                RENAME_STATE.with(|c| {
+                    let mut b = c.borrow_mut();
+                    let Some(rs) = b.as_mut() else { return };
+                    if rs.select_all {
+                        rs.text.clear();
+                        rs.select_all = false;
+                    }
+                    if rs.text.chars().count() < 48 {
+                        rs.text.push(ch);
+                        render_rename(hwnd, rs);
+                    }
+                });
             }
-            if id == IDC_RENAME_CANCEL {
-                let _ = unsafe { DestroyWindow(hwnd) };
-                return LRESULT(0);
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lp.0 & 0xFFFF) as i16 as f32;
+            let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
+            RENAME_STATE.with(|c| {
+                let mut b = c.borrow_mut();
+                let Some(rs) = b.as_mut() else { return };
+                let l = compute_rename_layout(rs.dpi);
+                let hs = l.save_btn.contains(x, y);
+                let hc = l.cancel_btn.contains(x, y);
+                if hs != rs.hover_save || hc != rs.hover_cancel {
+                    rs.hover_save = hs;
+                    rs.hover_cancel = hc;
+                    render_rename(hwnd, rs);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let x = (lp.0 & 0xFFFF) as i16 as f32;
+            let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
+            RENAME_STATE.with(|c| {
+                let mut b = c.borrow_mut();
+                let Some(rs) = b.as_mut() else { return };
+                let l = compute_rename_layout(rs.dpi);
+                if l.save_btn.contains(x, y) {
+                    rs.saved = true;
+                    rs.done = true;
+                } else if l.cancel_btn.contains(x, y) {
+                    rs.done = true;
+                } else if l.input.contains(x, y) && rs.select_all {
+                    rs.select_all = false;
+                    render_rename(hwnd, rs);
+                }
+            });
+            LRESULT(0)
         }
         WM_CLOSE => {
-            let _ = unsafe { DestroyWindow(hwnd) };
+            RENAME_STATE.with(|c| {
+                if let Some(rs) = c.borrow_mut().as_mut() {
+                    rs.done = true;
+                }
+            });
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
@@ -1925,9 +2062,10 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                 PopupHit::Row(idx) => {
                     desktops::jump_to(cur_idx, idx);
                 }
-                PopupHit::RenameRow(_) => {
+                PopupHit::RenameRow(idx) => {
+                    let badge = format!("Desktop {}", idx + 1);
                     if let Some((guid, current_name)) = rename_target
-                        && let Some(new_name) = unsafe { show_rename_dialog(pill_hwnd, &current_name) }
+                        && let Some(new_name) = unsafe { show_rename_dialog(pill_hwnd, &current_name, &badge) }
                     {
                         desktops::rename_desktop(&guid, &new_name);
                         STATE.with(|s| {
@@ -2125,6 +2263,10 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
                         st.settings.always_on_top = !st.settings.always_on_top;
                         changed_topmost = Some(st.settings.always_on_top);
                     }
+                    OptHit::DisableAnimations => {
+                        st.settings.disable_animations = !st.settings.disable_animations;
+                        desktops::set_windows_animations(!st.settings.disable_animations);
+                    }
                     OptHit::ShowNumber => st.settings.show_number = !st.settings.show_number,
                     OptHit::ShowArrows => st.settings.show_arrows = !st.settings.show_arrows,
                     OptHit::ToggleVertical => {
@@ -2219,6 +2361,9 @@ fn main() {
     let rf_up = autostart::is_rustyfiles_running();
     let pill_visible = !watch_rustyfiles || rf_up;
     let init_topmost = cfg.always_on_top;
+    if cfg.disable_animations {
+        desktops::set_windows_animations(false);
+    }
 
     if cfg.start_with_windows || cfg.start_with_rustyfiles {
         autostart::sync_run_entry(cfg.start_with_windows, cfg.start_with_rustyfiles);
