@@ -1027,25 +1027,33 @@ fn anchor_above_pill(pill_hwnd: HWND, win_w: i32, win_h: i32, dpi: u32, orientat
     clamp_to_screen(raw_x, raw_y, win_w, win_h)
 }
 
-fn hide_popup(st: &mut AppState) {
+fn take_hide_popup(st: &mut AppState) -> Option<HWND> {
     if st.popup_open {
         st.popup_open = false;
         st.popup_hover = PopupHit::None;
         st.last_popup_close_ms = now_ms();
-        unsafe {
-            let _ = ShowWindow(st.popup_hwnd, SW_HIDE);
-        }
         render_pill(st, None);
+        Some(st.popup_hwnd)
+    } else {
+        None
     }
 }
 
-fn hide_options(st: &mut AppState) {
+fn take_hide_options(st: &mut AppState) -> Option<HWND> {
     if st.options_open {
         st.options_open = false;
         st.options_hover = OptHit::None;
         st.last_options_close_ms = now_ms();
+        Some(st.options_hwnd)
+    } else {
+        None
+    }
+}
+
+fn do_hide(hwnd: Option<HWND>) {
+    if let Some(h) = hwnd {
         unsafe {
-            let _ = ShowWindow(st.options_hwnd, SW_HIDE);
+            let _ = ShowWindow(h, SW_HIDE);
         }
     }
 }
@@ -1053,18 +1061,20 @@ fn hide_options(st: &mut AppState) {
 fn toggle_popup() {
     let mut should_show = false;
     let mut popup_hwnd = HWND::default();
+    let mut to_hide_popup = None;
+    let mut to_hide_options = None;
     STATE.with(|s| {
-        let mut b = s.borrow_mut();
+        let Ok(mut b) = s.try_borrow_mut() else { return };
         let Some(st) = b.as_mut() else { return };
         if st.popup_open {
-            hide_popup(st);
+            to_hide_popup = take_hide_popup(st);
             return;
         }
         // Avoid immediately re-opening if clicking the center pill just dismissed the popup
         if now_ms().saturating_sub(st.last_popup_close_ms) < 180 {
             return;
         }
-        hide_options(st);
+        to_hide_options = take_hide_options(st);
         st.snapshot = desktops::read_snapshot();
         let l = compute_popup_layout(&st.snapshot, st.dpi);
         st.popup_pos = anchor_above_pill(st.pill_hwnd, l.win_w, l.win_h, st.dpi, st.settings.orientation);
@@ -1075,6 +1085,8 @@ fn toggle_popup() {
         popup_hwnd = st.popup_hwnd;
         should_show = true;
     });
+    do_hide(to_hide_popup);
+    do_hide(to_hide_options);
     if should_show {
         unsafe {
             let _ = SetWindowPos(popup_hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
@@ -1088,17 +1100,19 @@ fn toggle_popup() {
 fn toggle_options() {
     let mut should_show = false;
     let mut options_hwnd = HWND::default();
+    let mut to_hide_popup = None;
+    let mut to_hide_options = None;
     STATE.with(|s| {
-        let mut b = s.borrow_mut();
+        let Ok(mut b) = s.try_borrow_mut() else { return };
         let Some(st) = b.as_mut() else { return };
         if st.options_open {
-            hide_options(st);
+            to_hide_options = take_hide_options(st);
             return;
         }
         if now_ms().saturating_sub(st.last_options_close_ms) < 180 {
             return;
         }
-        hide_popup(st);
+        to_hide_popup = take_hide_popup(st);
         st.snapshot = desktops::read_snapshot();
         let l = compute_options_layout(st.dpi);
         st.options_pos = anchor_above_pill(st.pill_hwnd, l.win_w, l.win_h, st.dpi, st.settings.orientation);
@@ -1108,6 +1122,8 @@ fn toggle_options() {
         options_hwnd = st.options_hwnd;
         should_show = true;
     });
+    do_hide(to_hide_popup);
+    do_hide(to_hide_options);
     if should_show {
         unsafe {
             let _ = SetWindowPos(options_hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
@@ -1359,9 +1375,11 @@ fn on_timer() {
     let mut should_quit = false;
     let mut pill_hwnd = HWND::default();
     let mut show_change: Option<bool> = None;
+    let mut to_hide_popup = None;
+    let mut to_hide_options = None;
 
     STATE.with(|s| {
-        let mut borrow = s.borrow_mut();
+        let Ok(mut borrow) = s.try_borrow_mut() else { return };
         let Some(st) = borrow.as_mut() else { return };
         pill_hwnd = st.pill_hwnd;
         st.tick_count = st.tick_count.wrapping_add(1);
@@ -1413,13 +1431,15 @@ fn on_timer() {
                 should_quit = true;
             } else if st.watch_rustyfiles && st.pill_visible {
                 st.pill_visible = false;
-                hide_popup(st);
-                hide_options(st);
+                to_hide_popup = take_hide_popup(st);
+                to_hide_options = take_hide_options(st);
                 show_change = Some(false);
             }
         }
     });
 
+    do_hide(to_hide_popup);
+    do_hide(to_hide_options);
     if should_quit {
         unsafe { PostQuitMessage(0) };
         return;
@@ -1581,21 +1601,21 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
     match msg {
         WM_ACTIVATE => {
             if (wp.0 & 0xFFFF) == WA_INACTIVE {
-                STATE.with(|s| {
-                    if let Some(st) = s.borrow_mut().as_mut() {
-                        hide_popup(st);
-                    }
+                let to_hide = STATE.with(|s| {
+                    let Ok(mut b) = s.try_borrow_mut() else { return None };
+                    b.as_mut().and_then(take_hide_popup)
                 });
+                do_hide(to_hide);
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
             if wp.0 == VK_ESCAPE {
-                STATE.with(|s| {
-                    if let Some(st) = s.borrow_mut().as_mut() {
-                        hide_popup(st);
-                    }
+                let to_hide = STATE.with(|s| {
+                    let Ok(mut b) = s.try_borrow_mut() else { return None };
+                    b.as_mut().and_then(take_hide_popup)
                 });
+                do_hide(to_hide);
             }
             LRESULT(0)
         }
@@ -1603,7 +1623,8 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             let x = (lp.0 & 0xFFFF) as i16 as i32;
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut()
+                let Ok(mut b) = s.try_borrow_mut() else { return };
+                if let Some(st) = b.as_mut()
                     && st.popup_open
                 {
                     let l = compute_popup_layout(&st.snapshot, st.dpi);
@@ -1625,7 +1646,8 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
         }
         WM_MOUSELEAVE => {
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut()
+                let Ok(mut b) = s.try_borrow_mut() else { return };
+                if let Some(st) = b.as_mut()
                     && st.popup_open
                     && st.popup_hover != PopupHit::None
                 {
@@ -1640,18 +1662,20 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut cur_idx = 0;
             let mut total = 1;
+            let mut to_hide = None;
             let hit = STATE.with(|s| {
-                let mut b = s.borrow_mut();
+                let Ok(mut b) = s.try_borrow_mut() else { return PopupHit::None };
                 let Some(st) = b.as_mut() else { return PopupHit::None };
                 cur_idx = st.snapshot.current_index;
                 total = st.snapshot.items.len().max(1);
                 let l = compute_popup_layout(&st.snapshot, st.dpi);
                 let h = hit_popup(&l, x, y);
                 if matches!(h, PopupHit::TaskView | PopupHit::Row(_)) {
-                    hide_popup(st);
+                    to_hide = take_hide_popup(st);
                 }
                 h
             });
+            do_hide(to_hide);
             match hit {
                 PopupHit::Prev if cur_idx > 0 => {
                     desktops::previous_desktop();
@@ -1683,21 +1707,21 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
     match msg {
         WM_ACTIVATE => {
             if (wp.0 & 0xFFFF) == WA_INACTIVE {
-                STATE.with(|s| {
-                    if let Some(st) = s.borrow_mut().as_mut() {
-                        hide_options(st);
-                    }
+                let to_hide = STATE.with(|s| {
+                    let Ok(mut b) = s.try_borrow_mut() else { return None };
+                    b.as_mut().and_then(take_hide_options)
                 });
+                do_hide(to_hide);
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
             if wp.0 == VK_ESCAPE {
-                STATE.with(|s| {
-                    if let Some(st) = s.borrow_mut().as_mut() {
-                        hide_options(st);
-                    }
+                let to_hide = STATE.with(|s| {
+                    let Ok(mut b) = s.try_borrow_mut() else { return None };
+                    b.as_mut().and_then(take_hide_options)
                 });
+                do_hide(to_hide);
             }
             LRESULT(0)
         }
@@ -1705,7 +1729,8 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
             let x = (lp.0 & 0xFFFF) as i16 as i32;
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut()
+                let Ok(mut b) = s.try_borrow_mut() else { return };
+                if let Some(st) = b.as_mut()
                     && st.options_open
                 {
                     let l = compute_options_layout(st.dpi);
@@ -1727,7 +1752,8 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
         }
         WM_MOUSELEAVE => {
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut()
+                let Ok(mut b) = s.try_borrow_mut() else { return };
+                if let Some(st) = b.as_mut()
                     && st.options_open
                     && st.options_hover != OptHit::None
                 {
@@ -1743,9 +1769,10 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
             let mut do_rename = false;
             let mut do_quit = false;
             let mut pill_hwnd = HWND::default();
+            let mut to_hide = None;
 
             STATE.with(|s| {
-                let mut b = s.borrow_mut();
+                let Ok(mut b) = s.try_borrow_mut() else { return };
                 let Some(st) = b.as_mut() else { return };
                 pill_hwnd = st.pill_hwnd;
                 let l = compute_options_layout(st.dpi);
@@ -1756,7 +1783,7 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
                     OptHit::SizeMedium => st.settings.size = PillSize::Medium,
                     OptHit::SizeLarge => st.settings.size = PillSize::Large,
                     OptHit::Rename => {
-                        hide_options(st);
+                        to_hide = take_hide_options(st);
                         do_rename = true;
                         return;
                     }
@@ -1784,10 +1811,10 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
                         st.settings.y = None;
                         let pl = compute_pill_layout(&st.settings, st.dpi);
                         move_to = Some(default_pill_position(pl.win_w, pl.win_h, st.dpi));
-                        hide_options(st);
+                        to_hide = take_hide_options(st);
                     }
                     OptHit::Quit => {
-                        hide_options(st);
+                        to_hide = take_hide_options(st);
                         do_quit = true;
                         return;
                     }
@@ -1800,6 +1827,7 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
                 }
             });
 
+            do_hide(to_hide);
             if do_quit {
                 unsafe { PostQuitMessage(0) };
             } else if do_rename {
@@ -1809,7 +1837,8 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
                 {
                     desktops::rename_desktop(&cur.guid, &name);
                     STATE.with(|s| {
-                        if let Some(st) = s.borrow_mut().as_mut() {
+                        let Ok(mut b) = s.try_borrow_mut() else { return };
+                        if let Some(st) = b.as_mut() {
                             st.snapshot = desktops::read_snapshot();
                             render_pill(st, None);
                         }

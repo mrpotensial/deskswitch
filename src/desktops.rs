@@ -4,8 +4,7 @@ use std::time::Duration;
 
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegGetValueW, RegOpenKeyExW,
-    RegSetValueExW,
+    RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -237,6 +236,7 @@ pub fn rename_desktop(guid: &str, new_name: &str) -> bool {
 #[cfg(test)]
 #[allow(dead_code)]
 pub fn can_open_vd_key() -> bool {
+    use windows::Win32::System::Registry::RegOpenKeyExW;
     let sub_w = to_wide(KEY_VD);
     let mut hkey = HKEY::default();
     let ok = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub_w.as_ptr()), None, KEY_READ, &mut hkey) }.is_ok();
