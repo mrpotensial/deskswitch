@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsWindow,
     KillTimer, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
-    SM_CXSCREEN, SM_CYSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_CYSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer,
     SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_CREATE,
     WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
@@ -307,10 +307,23 @@ fn default_pill_position(_w: i32, h: i32, dpi: u32) -> (i32, i32) {
 fn clamp_to_screen(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
     let sx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     let sy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
-    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600);
+    let sw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(800);
+    let sh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(600);
     let nx = x.clamp(sx + 4, (sx + sw - w - 4).max(sx + 4));
     let ny = y.clamp(sy + 4, (sy + sh - h - 4).max(sy + 4));
+    (nx, ny)
+}
+
+/// Clamps the pill window using its *visible* bounds rather than the full layered surface,
+/// so the invisible drop-shadow margin may overhang a screen edge (e.g. when centered on the taskbar).
+fn clamp_pill_to_screen(x: i32, y: i32, win_w: i32, win_h: i32, dpi: u32) -> (i32, i32) {
+    let sx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let sy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let sw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(800);
+    let sh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(600);
+    let pad = px_i(SHADOW_PAD_LOGICAL, dpi, 1.0);
+    let nx = x.clamp(sx - pad, (sx + sw - win_w + pad).max(sx - pad));
+    let ny = y.clamp(sy - pad, (sy + sh - win_h + pad).max(sy - pad));
     (nx, ny)
 }
 
@@ -2474,7 +2487,7 @@ fn main() {
     let dpi = unsafe { GetDpiForWindow(pill_hwnd) }.max(96);
     let init_layout = compute_pill_layout(&cfg, dpi);
     let init_pos = match (cfg.x, cfg.y) {
-        (Some(x), Some(y)) => clamp_to_screen(x, y, init_layout.win_w, init_layout.win_h),
+        (Some(x), Some(y)) => clamp_pill_to_screen(x, y, init_layout.win_w, init_layout.win_h, dpi),
         _ => default_pill_position(init_layout.win_w, init_layout.win_h, dpi),
     };
 
