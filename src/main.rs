@@ -25,13 +25,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsWindow,
-    KillTimer, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
+    GetSystemMetrics, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    IsWindow, KillTimer, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_CYSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_CREATE,
     WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
@@ -331,6 +331,23 @@ fn apply_zorder(hwnd: HWND, always_on_top: bool) {
     let z = if always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
     unsafe {
         let _ = SetWindowPos(hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+fn set_hand_cursor(hand: bool) {
+    unsafe {
+        let id = if hand { IDC_HAND } else { IDC_ARROW };
+        if let Ok(cur) = LoadCursorW(None, id) {
+            SetCursor(Some(cur));
+        }
+    }
+}
+
+fn set_ibeam_cursor() {
+    unsafe {
+        if let Ok(cur) = LoadCursorW(None, IDC_IBEAM) {
+            SetCursor(Some(cur));
+        }
     }
 }
 
@@ -1677,6 +1694,13 @@ unsafe extern "system" fn rename_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 let l = compute_rename_layout(rs.dpi);
                 let hs = l.save_btn.contains(x, y);
                 let hc = l.cancel_btn.contains(x, y);
+                if hs || hc {
+                    set_hand_cursor(true);
+                } else if l.input.contains(x, y) {
+                    set_ibeam_cursor();
+                } else {
+                    set_hand_cursor(false);
+                }
                 if hs != rs.hover_save || hc != rs.hover_cancel {
                     rs.hover_save = hs;
                     rs.hover_cancel = hc;
@@ -1684,6 +1708,30 @@ unsafe extern "system" fn rename_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 }
             });
             LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let mut pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut pt) };
+            let mut wr = RECT::default();
+            let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+            let fx = (pt.x - wr.left) as f32;
+            let fy = (pt.y - wr.top) as f32;
+            let handled = RENAME_STATE.with(|c| {
+                let Ok(b) = c.try_borrow() else { return false };
+                let Some(rs) = b.as_ref() else { return false };
+                let l = compute_rename_layout(rs.dpi);
+                if l.save_btn.contains(fx, fy) || l.cancel_btn.contains(fx, fy) {
+                    set_hand_cursor(true);
+                    true
+                } else if l.input.contains(fx, fy) {
+                    set_ibeam_cursor();
+                    true
+                } else {
+                    set_hand_cursor(false);
+                    true
+                }
+            });
+            if handled { LRESULT(1) } else { unsafe { DefWindowProcW(hwnd, msg, wp, lp) } }
         }
         WM_LBUTTONUP => {
             let x = (lp.0 & 0xFFFF) as i16 as f32;
@@ -1864,6 +1912,7 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     }
                     let l = compute_pill_layout(&st.settings, st.dpi);
                     let z = hit_pill(&l, x, y);
+                    set_hand_cursor(z != Zone::None);
                     if z != st.hover {
                         st.hover = z;
                         render_pill(st, None);
@@ -1878,6 +1927,16 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             };
             let _ = unsafe { TrackMouseEvent(&mut tme) };
             LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let hand = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|st| st.hover != Zone::None))
+                    .unwrap_or(false)
+            });
+            set_hand_cursor(hand);
+            LRESULT(1)
         }
         WM_MOUSELEAVE => {
             STATE.with(|s| {
@@ -2016,6 +2075,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                 {
                     let l = compute_popup_layout(&st.snapshot, st.dpi);
                     let h = hit_popup(&l, x, y);
+                    set_hand_cursor(h != PopupHit::None);
                     if h != st.popup_hover {
                         st.popup_hover = h;
                         render_popup(st);
@@ -2030,6 +2090,16 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             };
             let _ = unsafe { TrackMouseEvent(&mut tme) };
             LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let hand = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|st| st.popup_hover != PopupHit::None))
+                    .unwrap_or(false)
+            });
+            set_hand_cursor(hand);
+            LRESULT(1)
         }
         WM_MOUSELEAVE => {
             STATE.with(|s| {
@@ -2228,6 +2298,7 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
                     }
                     let l = compute_options_layout(st.dpi);
                     let h = hit_options(&l, x, y);
+                    set_hand_cursor(h != OptHit::None);
                     if h != st.options_hover {
                         st.options_hover = h;
                         render_options(st);
@@ -2242,6 +2313,19 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
             };
             let _ = unsafe { TrackMouseEvent(&mut tme) };
             LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let hand = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|b| {
+                        b.as_ref()
+                            .map(|st| st.options_hover != OptHit::None || st.active_slider != ActiveSlider::None)
+                    })
+                    .unwrap_or(false)
+            });
+            set_hand_cursor(hand);
+            LRESULT(1)
         }
         WM_MOUSELEAVE => {
             STATE.with(|s| {
