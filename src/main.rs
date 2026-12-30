@@ -88,6 +88,7 @@ enum OptHit {
     ShowBackground,
     AlwaysOnTop,
     DisableAnimations,
+    CenterTaskView,
     ShowNumber,
     ShowArrows,
     ToggleVertical,
@@ -738,6 +739,7 @@ struct OptionsLayout {
     show_bg: RectF,
     always_on_top: RectF,
     disable_anim: RectF,
+    center_task_view: RectF,
     show_number: RectF,
     show_arrows: RectF,
     vertical: RectF,
@@ -790,6 +792,7 @@ fn compute_options_layout(dpi: u32) -> OptionsLayout {
     let show_bg = next_row(&mut y);
     let always_on_top = next_row(&mut y);
     let disable_anim = next_row(&mut y);
+    let center_task_view = next_row(&mut y);
     let show_number = next_row(&mut y);
     let show_arrows = next_row(&mut y);
     let vertical = next_row(&mut y);
@@ -826,6 +829,7 @@ fn compute_options_layout(dpi: u32) -> OptionsLayout {
         show_bg,
         always_on_top,
         disable_anim,
+        center_task_view,
         show_number,
         show_arrows,
         vertical,
@@ -853,6 +857,8 @@ fn hit_options(l: &OptionsLayout, x: i32, y: i32) -> OptHit {
         OptHit::AlwaysOnTop
     } else if l.disable_anim.contains(fx, fy) {
         OptHit::DisableAnimations
+    } else if l.center_task_view.contains(fx, fy) {
+        OptHit::CenterTaskView
     } else if l.show_number.contains(fx, fy) {
         OptHit::ShowNumber
     } else if l.show_arrows.contains(fx, fy) {
@@ -1051,6 +1057,7 @@ fn render_options(st: &AppState) {
     draw_toggle(l.show_bg, "Show background", st.settings.show_background, OptHit::ShowBackground);
     draw_toggle(l.always_on_top, "Always on top", st.settings.always_on_top, OptHit::AlwaysOnTop);
     draw_toggle(l.disable_anim, "Disable animations", st.settings.disable_animations, OptHit::DisableAnimations);
+    draw_toggle(l.center_task_view, "Center opens Task View", st.settings.center_opens_task_view, OptHit::CenterTaskView);
     draw_toggle(l.show_number, "Show desktop number", st.settings.show_number, OptHit::ShowNumber);
     draw_toggle(l.show_arrows, "Show prev/next arrows", st.settings.show_arrows, OptHit::ShowArrows);
     draw_toggle(l.vertical, "Vertical layout", st.settings.orientation == Orientation::Vertical, OptHit::ToggleVertical);
@@ -1894,6 +1901,7 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_LBUTTONUP => {
             let _ = unsafe { ReleaseCapture() };
             let mut action = Zone::None;
+            let mut center_tv = false;
             STATE.with(|s| {
                 let Ok(mut b) = s.try_borrow_mut() else { return };
                 if let Some(st) = b.as_mut() {
@@ -1905,6 +1913,7 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                         settings::save(&st.settings);
                     } else {
                         action = st.pressed;
+                        center_tv = st.settings.center_opens_task_view;
                     }
                     st.dragging = false;
                     st.drag_moved = false;
@@ -1919,7 +1928,13 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 Zone::Next => {
                     desktops::next_desktop();
                 }
-                Zone::Center => toggle_popup(),
+                Zone::Center => {
+                    if center_tv {
+                        desktops::task_view();
+                    } else {
+                        toggle_popup();
+                    }
+                }
                 Zone::None => {}
             }
             LRESULT(0)
@@ -2266,6 +2281,9 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
                     OptHit::DisableAnimations => {
                         st.settings.disable_animations = !st.settings.disable_animations;
                         desktops::set_windows_animations(!st.settings.disable_animations);
+                    }
+                    OptHit::CenterTaskView => {
+                        st.settings.center_opens_task_view = !st.settings.center_opens_task_view;
                     }
                     OptHit::ShowNumber => st.settings.show_number = !st.settings.show_number,
                     OptHit::ShowArrows => st.settings.show_arrows = !st.settings.show_arrows,

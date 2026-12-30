@@ -46,6 +46,8 @@ pub struct Settings {
     pub always_on_top: bool,
     /// Disables Windows' desktop/window switch animations (`SPI_SETCLIENTAREAANIMATION`).
     pub disable_animations: bool,
+    /// When `true`, clicking the center desktop badge opens Task View directly instead of the popup.
+    pub center_opens_task_view: bool,
     pub orientation: Orientation,
     pub show_number: bool,
     pub show_arrows: bool,
@@ -76,6 +78,7 @@ impl Default for Settings {
             show_background: true,
             always_on_top: true,
             disable_animations: false,
+            center_opens_task_view: false,
             orientation: Orientation::Horizontal,
             show_number: true,
             show_arrows: true,
