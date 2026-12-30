@@ -8,51 +8,62 @@ mod settings;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use desktops::Snapshot;
 use gfx::{GdiplusSession, Surface, argb, argb_rgb, mix_rgb};
 use look::Palette;
-use settings::{Orientation, PillSize, Settings};
+use settings::{Orientation, Settings};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject,
-    DrawTextW, DT_LEFT, DT_SINGLELINE, DT_VCENTER, EndPaint, FF_DONTCARE, FW_SEMIBOLD, FillRect,
-    HDC, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    TRANSPARENT, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
+    EndPaint, FF_DONTCARE, FW_SEMIBOLD, FillRect, HDC, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, ES_AUTOHSCROLL, GetCursorPos, GetDlgItem, GetMessageW, GetSystemMetrics,
-    GetWindowRect, GetWindowTextW, HMENU, HWND_TOPMOST, IDC_ARROW, IsWindow, LoadCursorW, MSG,
-    PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-    WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE,
+    GetWindowRect, GetWindowTextW, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsWindow,
+    KillTimer, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
+    SM_CXSCREEN, SM_CYSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_STYLE,
+    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
 const TIMER_POLL: usize = 1;
+const TIMER_DISMISS: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const POLL_MS: u32 = 350;
+const DISMISS_MS: u32 = 45;
 const RF_CHECK_EVERY: u32 = 8; // ~2.8 s
 const LOOK_CHECK_EVERY: u32 = 4; // ~1.4 s
+const TOPMOST_CHECK_EVERY: u32 = 4; // ~1.4 s
 const MA_NOACTIVATE: isize = 3;
 const WA_INACTIVE: usize = 0;
 const VK_ESCAPE: usize = 0x1B;
 const VK_RETURN: usize = 0x0D;
+const VK_LBUTTON: i32 = 0x01;
+const VK_RBUTTON: i32 = 0x02;
 const SHADOW_PAD_LOGICAL: f32 = 7.0;
+
+const SCALE_MIN: f32 = 0.75;
+const SCALE_MAX: f32 = 1.60;
+const OPACITY_MIN: f32 = 20.0;
+const OPACITY_MAX: f32 = 100.0;
 
 const IDC_RENAME_EDIT: isize = 401;
 const IDC_RENAME_OK: isize = 402;
@@ -72,6 +83,7 @@ enum PopupHit {
     Prev,
     Next,
     Row(usize),
+    RenameRow(usize),
     CloseRow(usize),
     NewDesktop,
     TaskView,
@@ -80,10 +92,10 @@ enum PopupHit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OptHit {
     None,
-    SizeSmall,
-    SizeMedium,
-    SizeLarge,
-    Rename,
+    SizeSlider,
+    OpacitySlider,
+    ShowBackground,
+    AlwaysOnTop,
     ShowNumber,
     ShowArrows,
     ToggleVertical,
@@ -93,6 +105,13 @@ enum OptHit {
     ExitRf,
     ResetPos,
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveSlider {
+    None,
+    Size,
+    Opacity,
 }
 
 struct AppState {
@@ -114,6 +133,7 @@ struct AppState {
     options_open: bool,
     options_hover: OptHit,
     options_pos: (i32, i32),
+    active_slider: ActiveSlider,
     dragging: bool,
     drag_moved: bool,
     drag_start_cursor: POINT,
@@ -122,8 +142,11 @@ struct AppState {
     seen_rustyfiles: bool,
     pill_visible: bool,
     tick_count: u32,
+    last_popup_open_ms: u64,
     last_popup_close_ms: u64,
+    last_options_open_ms: u64,
     last_options_close_ms: u64,
+    prev_mouse_down: bool,
 }
 
 thread_local! {
@@ -132,7 +155,6 @@ thread_local! {
 }
 
 fn now_ms() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -175,10 +197,17 @@ impl RectF {
     }
 }
 
+fn pt_in_rect(pt: POINT, r: RECT) -> bool {
+    pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+}
+
+fn scale_alpha(base: u8, opacity_pct: u8) -> u8 {
+    (((base as f32) * (opacity_pct as f32 / 100.0)).round()).clamp(0.0, 255.0) as u8
+}
+
 struct PillLayout {
     win_w: i32,
     win_h: i32,
-    pad_shadow: f32,
     pill: RectF,
     prev: RectF,
     center: RectF,
@@ -187,7 +216,7 @@ struct PillLayout {
 }
 
 fn compute_pill_layout(s: &Settings, dpi: u32) -> PillLayout {
-    let sc = s.size.scale();
+    let sc = s.effective_scale();
     let pad_shadow = px(SHADOW_PAD_LOGICAL, dpi, 1.0).round();
     let pad = px(2.0, dpi, sc);
     let btn_arrow = px(18.0, dpi, sc);
@@ -240,7 +269,7 @@ fn compute_pill_layout(s: &Settings, dpi: u32) -> PillLayout {
     let pill = RectF { x: pad_shadow, y: pad_shadow, w: pill_w, h: pill_h };
     let win_w = (pill_w + pad_shadow * 2.0).round() as i32;
     let win_h = (pill_h + pad_shadow * 2.0).round() as i32;
-    PillLayout { win_w, win_h, pad_shadow, pill, prev, center, next, sc }
+    PillLayout { win_w, win_h, pill, prev, center, next, sc }
 }
 
 fn hit_pill(l: &PillLayout, x: i32, y: i32) -> Zone {
@@ -278,6 +307,13 @@ fn clamp_to_screen(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
     (nx, ny)
 }
 
+fn apply_zorder(hwnd: HWND, always_on_top: bool) {
+    let z = if always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
 fn render_pill(st: &AppState, move_to: Option<(i32, i32)>) {
     let l = compute_pill_layout(&st.settings, st.dpi);
     let (wx, wy) = if let Some(pos) = move_to {
@@ -290,19 +326,32 @@ fn render_pill(st: &AppState, move_to: Option<(i32, i32)>) {
 
     let Some(surf) = Surface::new(l.win_w, l.win_h) else { return };
     let pal = &st.palette;
+    let opacity = st.settings.effective_opacity();
     let radius = l.pill.w.min(l.pill.h) * 0.5;
 
-    // Soft outer drop shadow
-    surf.draw_shadow(l.pill.x, l.pill.y, l.pill.w, l.pill.h, radius, pal.dark);
-
-    // Solid pill background + crisp subtle anti-aliased border
-    surf.fill_round_rect(l.pill.x, l.pill.y, l.pill.w, l.pill.h, radius, argb_rgb(248, pal.card));
-    let border_col = if pal.dark {
-        mix_rgb(pal.border, pal.text, 0.08)
-    } else {
-        pal.border
-    };
-    surf.stroke_round_rect(l.pill.x, l.pill.y, l.pill.w, l.pill.h, radius, px(1.0, st.dpi, 1.0).max(1.0), argb_rgb(235, border_col));
+    if st.settings.show_background {
+        // Soft shadow scaled nicely with opacity
+        if opacity >= 45 {
+            surf.draw_shadow(l.pill.x, l.pill.y, l.pill.w, l.pill.h, radius, pal.dark);
+        }
+        let bg_a = scale_alpha(248, opacity);
+        let br_a = scale_alpha(235, opacity);
+        surf.fill_round_rect(l.pill.x, l.pill.y, l.pill.w, l.pill.h, radius, argb_rgb(bg_a, pal.card));
+        let border_col = if pal.dark {
+            mix_rgb(pal.border, pal.text, 0.08)
+        } else {
+            pal.border
+        };
+        surf.stroke_round_rect(
+            l.pill.x,
+            l.pill.y,
+            l.pill.w,
+            l.pill.h,
+            radius,
+            px(1.0, st.dpi, 1.0).max(1.0),
+            argb_rgb(br_a, border_col),
+        );
+    }
 
     let total = st.snapshot.items.len().max(1);
     let cur = st.snapshot.current_index.min(total - 1);
@@ -316,9 +365,11 @@ fn render_pill(st: &AppState, move_to: Option<(i32, i32)>) {
         }
         if st.pressed == zone {
             let pressed_col = mix_rgb(pal.hover, pal.text, if pal.dark { 0.14 } else { 0.08 });
-            surf.fill_round_rect(r.x, r.y, r.w, r.h, r.w.min(r.h) * 0.5, argb_rgb(235, pressed_col));
+            let a = if st.settings.show_background { 235 } else { 155 };
+            surf.fill_round_rect(r.x, r.y, r.w, r.h, r.w.min(r.h) * 0.5, argb_rgb(a, pressed_col));
         } else if st.hover == zone || (zone == Zone::Center && st.popup_open) {
-            surf.fill_round_rect(r.x, r.y, r.w, r.h, r.w.min(r.h) * 0.5, argb_rgb(220, pal.hover));
+            let a = if st.settings.show_background { 220 } else { 130 };
+            surf.fill_round_rect(r.x, r.y, r.w, r.h, r.w.min(r.h) * 0.5, argb_rgb(a, pal.hover));
         }
     };
 
@@ -328,12 +379,13 @@ fn render_pill(st: &AppState, move_to: Option<(i32, i32)>) {
     }
     draw_zone_bg(l.center, Zone::Center);
 
-    // Crisp anti-aliased chevrons matching the SVG preview
+    // Crisp anti-aliased chevrons
     let chev_size = px(4.0, st.dpi, l.sc);
     let chev_stroke = px(1.5, st.dpi, l.sc).max(1.2);
+    let fg_a = if st.settings.show_background { 248 } else { 255 };
     if st.settings.show_arrows {
-        let prev_col = if can_prev { argb_rgb(245, pal.text) } else { argb_rgb(95, pal.muted) };
-        let next_col = if can_next { argb_rgb(245, pal.text) } else { argb_rgb(95, pal.muted) };
+        let prev_col = if can_prev { argb_rgb(fg_a, pal.text) } else { argb_rgb(100, pal.muted) };
+        let next_col = if can_next { argb_rgb(fg_a, pal.text) } else { argb_rgb(100, pal.muted) };
         let (dir_p, dir_n) = if st.settings.orientation == Orientation::Horizontal { (0, 1) } else { (2, 3) };
         surf.draw_chevron(l.prev.cx(), l.prev.cy(), chev_size, chev_stroke, dir_p, prev_col);
         surf.draw_chevron(l.next.cx(), l.next.cy(), chev_size, chev_stroke, dir_n, next_col);
@@ -341,24 +393,26 @@ fn render_pill(st: &AppState, move_to: Option<(i32, i32)>) {
 
     // Stacked desktop badge icon with crisp active desktop number
     let icon_sz = px(20.5, st.dpi, l.sc);
-    let badge_bg = if st.pressed == Zone::Center {
-        mix_rgb(pal.hover, pal.text, if pal.dark { 0.14 } else { 0.08 })
+    let badge_bg = if !st.settings.show_background {
+        argb_rgb(if st.hover == Zone::Center || st.popup_open { 145 } else { 110 }, pal.card)
+    } else if st.pressed == Zone::Center {
+        argb_rgb(255, mix_rgb(pal.hover, pal.text, if pal.dark { 0.14 } else { 0.08 }))
     } else if st.hover == Zone::Center || st.popup_open {
-        pal.hover
+        argb_rgb(255, pal.hover)
     } else {
-        pal.card
+        argb_rgb(scale_alpha(255, opacity.max(45)), pal.card)
     };
-    let back_stroke = argb_rgb(if pal.dark { 120 } else { 135 }, pal.muted);
+    let back_stroke = argb_rgb(if pal.dark { 130 } else { 145 }, pal.muted);
     let front_stroke = if st.popup_open {
         argb_rgb(255, pal.accent)
     } else {
-        argb_rgb(245, pal.text)
+        argb_rgb(fg_a, pal.text)
     };
     surf.draw_desktop_badge(
         l.center.cx(),
         l.center.cy(),
         icon_sz,
-        argb_rgb(255, badge_bg),
+        badge_bg,
         front_stroke,
         back_stroke,
         argb_rgb(255, pal.text),
@@ -366,7 +420,6 @@ fn render_pill(st: &AppState, move_to: Option<(i32, i32)>) {
         st.settings.show_number.then_some(cur + 1),
     );
 
-    let _ = l.pad_shadow;
     surf.present(st.pill_hwnd, wx, wy);
 }
 
@@ -377,7 +430,7 @@ struct PopupLayout {
     prev: RectF,
     title: RectF,
     next: RectF,
-    rows: Vec<(usize, RectF, RectF)>, // (index, row_rect, close_rect)
+    rows: Vec<(usize, RectF, RectF, RectF)>, // (index, row_rect, rename_rect, close_rect)
     divider_y: f32,
     new_btn: RectF,
     tv_btn: RectF,
@@ -385,7 +438,7 @@ struct PopupLayout {
 
 fn compute_popup_layout(snap: &Snapshot, dpi: u32) -> PopupLayout {
     let sh = px(SHADOW_PAD_LOGICAL, dpi, 1.0).round();
-    let card_w = px(252.0, dpi, 1.0).round();
+    let card_w = px(262.0, dpi, 1.0).round();
     let pad = px(8.0, dpi, 1.0);
     let hdr_h = px(30.0, dpi, 1.0);
     let hdr_btn = px(30.0, dpi, 1.0);
@@ -404,21 +457,36 @@ fn compute_popup_layout(snap: &Snapshot, dpi: u32) -> PopupLayout {
     y += hdr_h + px(7.0, dpi, 1.0);
 
     let total = snap.items.len();
-    let close_sz = px(20.0, dpi, 1.0);
+    let icon_btn = px(22.0, dpi, 1.0);
     let mut rows = Vec::with_capacity(total);
     for d in &snap.items {
         let row_rect = RectF { x, y, w: inner_w, h: row_h };
         let close_rect = if d.current && total > 1 {
             RectF {
-                x: x + inner_w - close_sz - px(5.0, dpi, 1.0),
-                y: y + (row_h - close_sz) * 0.5,
-                w: close_sz,
-                h: close_sz,
+                x: x + inner_w - icon_btn - px(4.0, dpi, 1.0),
+                y: y + (row_h - icon_btn) * 0.5,
+                w: icon_btn,
+                h: icon_btn,
             }
         } else {
             RectF::EMPTY
         };
-        rows.push((d.index, row_rect, close_rect));
+        let rename_rect = if d.current {
+            let right_edge = if close_rect.w > 0.0 {
+                close_rect.x - px(2.0, dpi, 1.0)
+            } else {
+                x + inner_w - px(4.0, dpi, 1.0)
+            };
+            RectF {
+                x: right_edge - icon_btn,
+                y: y + (row_h - icon_btn) * 0.5,
+                w: icon_btn,
+                h: icon_btn,
+            }
+        } else {
+            RectF::EMPTY
+        };
+        rows.push((d.index, row_rect, rename_rect, close_rect));
         y += row_h + row_gap;
     }
 
@@ -447,9 +515,12 @@ fn hit_popup(l: &PopupLayout, x: i32, y: i32) -> PopupHit {
     if l.next.contains(fx, fy) {
         return PopupHit::Next;
     }
-    for &(idx, row, close) in &l.rows {
+    for &(idx, row, rename, close) in &l.rows {
         if close.contains(fx, fy) {
             return PopupHit::CloseRow(idx);
+        }
+        if rename.contains(fx, fy) {
+            return PopupHit::RenameRow(idx);
         }
         if row.contains(fx, fy) {
             return PopupHit::Row(idx);
@@ -471,13 +542,13 @@ fn render_popup(st: &AppState) {
     let l = compute_popup_layout(&st.snapshot, st.dpi);
     let Some(surf) = Surface::new(l.win_w, l.win_h) else { return };
     let pal = &st.palette;
+    let card_a = scale_alpha(250, st.settings.effective_opacity().max(55));
     let r_card = px(12.0, st.dpi, 1.0);
     let r_btn = px(8.0, st.dpi, 1.0);
     let s1 = px(1.0, st.dpi, 1.0).max(1.0);
 
-    // Shadow + card surface
     surf.draw_shadow(l.card.x, l.card.y, l.card.w, l.card.h, r_card, pal.dark);
-    surf.fill_round_rect(l.card.x, l.card.y, l.card.w, l.card.h, r_card, argb_rgb(250, pal.card));
+    surf.fill_round_rect(l.card.x, l.card.y, l.card.w, l.card.h, r_card, argb_rgb(card_a, pal.card));
     let border_col = if pal.dark { mix_rgb(pal.border, pal.text, 0.08) } else { pal.border };
     surf.stroke_round_rect(l.card.x, l.card.y, l.card.w, l.card.h, r_card, s1, argb_rgb(235, border_col));
 
@@ -489,7 +560,7 @@ fn render_popup(st: &AppState) {
     let btn_hover = mix_rgb(pal.hover, pal.text, if pal.dark { 0.05 } else { 0.02 });
     let sub_border = argb_rgb(if pal.dark { 95 } else { 145 }, pal.border);
 
-    // Header prev button
+    // Header prev
     let prev_bg = if st.popup_hover == PopupHit::Prev && can_prev { btn_hover } else { btn_bg };
     surf.fill_round_rect(l.prev.x, l.prev.y, l.prev.w, l.prev.h, r_btn, argb_rgb(245, prev_bg));
     surf.stroke_round_rect(l.prev.x, l.prev.y, l.prev.w, l.prev.h, r_btn, s1, sub_border);
@@ -517,7 +588,7 @@ fn render_popup(st: &AppState) {
         argb_rgb(255, pal.text),
     );
 
-    // Header next button
+    // Header next
     let next_bg = if st.popup_hover == PopupHit::Next && can_next { btn_hover } else { btn_bg };
     surf.fill_round_rect(l.next.x, l.next.y, l.next.w, l.next.h, r_btn, argb_rgb(245, next_bg));
     surf.stroke_round_rect(l.next.x, l.next.y, l.next.w, l.next.h, r_btn, s1, sub_border);
@@ -531,9 +602,9 @@ fn render_popup(st: &AppState) {
     );
 
     // Desktop list rows
-    for (idx, row, close) in &l.rows {
+    for (idx, row, rename, close) in &l.rows {
         let Some(d) = st.snapshot.items.get(*idx) else { continue };
-        let hovered = st.popup_hover == PopupHit::Row(*idx) || st.popup_hover == PopupHit::CloseRow(*idx);
+        let hovered = matches!(st.popup_hover, PopupHit::Row(i) | PopupHit::RenameRow(i) | PopupHit::CloseRow(i) if i == *idx);
         if d.current {
             let row_bg = if hovered { btn_hover } else { pal.hover };
             surf.fill_round_rect(row.x, row.y, row.w, row.h, r_btn, argb_rgb(235, row_bg));
@@ -541,16 +612,21 @@ fn render_popup(st: &AppState) {
             surf.fill_round_rect(row.x, row.y, row.w, row.h, r_btn, argb_rgb(210, btn_bg));
         }
 
-        // Indicator dot
         let dot_sz = px(7.0, st.dpi, 1.0);
         let dot_x = row.x + px(10.0, st.dpi, 1.0);
         let dot_y = row.cy() - dot_sz * 0.5;
         let dot_col = if d.current { argb_rgb(255, pal.accent) } else { argb_rgb(160, pal.border) };
         surf.fill_ellipse(dot_x, dot_y, dot_sz, dot_sz, dot_col);
 
-        let right_pad = if close.w > 0.0 { close.w + px(8.0, st.dpi, 1.0) } else { px(10.0, st.dpi, 1.0) };
+        let right_edge = if rename.w > 0.0 {
+            rename.x - px(4.0, st.dpi, 1.0)
+        } else if close.w > 0.0 {
+            close.x - px(4.0, st.dpi, 1.0)
+        } else {
+            row.x + row.w - px(8.0, st.dpi, 1.0)
+        };
         let text_x = dot_x + dot_sz + px(9.0, st.dpi, 1.0);
-        let text_w = (row.x + row.w - right_pad - text_x).max(20.0);
+        let text_w = (right_edge - text_x).max(20.0);
         let label = format!("Desktop {} — {}", d.index + 1, d.display_name());
         let text_col = if d.current || hovered { argb_rgb(255, pal.text) } else { argb_rgb(225, pal.muted) };
         surf.draw_text_left(
@@ -565,17 +641,27 @@ fn render_popup(st: &AppState) {
             text_col,
         );
 
+        // Pencil rename button next to close button on active row
+        if rename.w > 0.0 {
+            let ren_hov = st.popup_hover == PopupHit::RenameRow(*idx);
+            if ren_hov {
+                surf.fill_round_rect(rename.x, rename.y, rename.w, rename.h, px(5.0, st.dpi, 1.0), argb_rgb(220, pal.card));
+            }
+            let p_col = if ren_hov { argb_rgb(255, pal.accent) } else { argb_rgb(200, pal.muted) };
+            surf.draw_pencil(rename.cx(), rename.cy(), px(10.2, st.dpi, 1.0), px(1.3, st.dpi, 1.0).max(1.0), p_col);
+        }
+
         if close.w > 0.0 {
             let close_hov = st.popup_hover == PopupHit::CloseRow(*idx);
             if close_hov {
                 surf.fill_round_rect(close.x, close.y, close.w, close.h, px(5.0, st.dpi, 1.0), argb_rgb(220, pal.card));
             }
-            let x_col = if close_hov { argb_rgb(255, pal.danger) } else { argb_rgb(190, pal.muted) };
+            let x_col = if close_hov { argb_rgb(255, pal.danger) } else { argb_rgb(200, pal.muted) };
             surf.draw_close_x(close.cx(), close.cy(), px(3.8, st.dpi, 1.0), px(1.4, st.dpi, 1.0).max(1.1), x_col);
         }
     }
 
-    // Subtle divider
+    // Divider
     surf.draw_line_round(
         l.card.x + px(10.0, st.dpi, 1.0),
         l.divider_y,
@@ -612,7 +698,7 @@ fn render_popup(st: &AppState) {
     surf.fill_round_rect(l.tv_btn.x, l.tv_btn.y, l.tv_btn.w, l.tv_btn.h, r_btn, argb_rgb(245, tv_bg));
     surf.stroke_round_rect(l.tv_btn.x, l.tv_btn.y, l.tv_btn.w, l.tv_btn.h, r_btn, s1, sub_border);
     surf.draw_task_view(
-        l.tv_btn.x + px(24.0, st.dpi, 1.0),
+        l.tv_btn.x + px(25.0, st.dpi, 1.0),
         l.tv_btn.cy(),
         px(10.0, st.dpi, 1.0),
         px(1.25, st.dpi, 1.0).max(1.0),
@@ -623,9 +709,9 @@ fn render_popup(st: &AppState) {
         &pal.font,
         px(11.3, st.dpi, 1.0),
         false,
-        l.tv_btn.x + px(35.0, st.dpi, 1.0),
+        l.tv_btn.x + px(36.0, st.dpi, 1.0),
         l.tv_btn.y,
-        l.tv_btn.w - px(39.0, st.dpi, 1.0),
+        l.tv_btn.w - px(40.0, st.dpi, 1.0),
         l.tv_btn.h,
         argb_rgb(250, pal.text),
     );
@@ -638,11 +724,13 @@ struct OptionsLayout {
     win_h: i32,
     card: RectF,
     header_y: f32,
-    seg_s: RectF,
-    seg_m: RectF,
-    seg_l: RectF,
-    rename: RectF,
+    size_label_y: f32,
+    size_slider: RectF,
+    opacity_label_y: f32,
+    opacity_slider: RectF,
     div1: f32,
+    show_bg: RectF,
+    always_on_top: RectF,
     show_number: RectF,
     show_arrows: RectF,
     vertical: RectF,
@@ -658,7 +746,7 @@ struct OptionsLayout {
 
 fn compute_options_layout(dpi: u32) -> OptionsLayout {
     let sh = px(SHADOW_PAD_LOGICAL, dpi, 1.0).round();
-    let card_w = px(228.0, dpi, 1.0).round();
+    let card_w = px(236.0, dpi, 1.0).round();
     let pad = px(7.0, dpi, 1.0);
     let inner_w = card_w - pad * 2.0;
     let x = sh + pad;
@@ -667,17 +755,24 @@ fn compute_options_layout(dpi: u32) -> OptionsLayout {
     let header_y = y;
     y += px(26.0, dpi, 1.0);
 
-    // Inline Size segmented control row
-    let seg_h = px(26.0, dpi, 1.0);
-    let seg_total_w = px(92.0, dpi, 1.0);
-    let seg_x = x + inner_w - seg_total_w - px(4.0, dpi, 1.0);
-    let seg_w = seg_total_w / 3.0;
-    let seg_s = RectF { x: seg_x, y, w: seg_w, h: seg_h };
-    let seg_m = RectF { x: seg_x + seg_w, y, w: seg_w, h: seg_h };
-    let seg_l = RectF { x: seg_x + seg_w * 2.0, y, w: seg_w, h: seg_h };
-    y += seg_h + px(6.0, dpi, 1.0);
+    // Size slider block
+    let size_label_y = y;
+    y += px(18.0, dpi, 1.0);
+    let slider_h = px(20.0, dpi, 1.0);
+    let slider_pad = px(8.0, dpi, 1.0);
+    let size_slider = RectF { x: x + slider_pad, y, w: inner_w - slider_pad * 2.0, h: slider_h };
+    y += slider_h + px(6.0, dpi, 1.0);
 
-    let row_h = px(28.0, dpi, 1.0);
+    // Opacity slider block
+    let opacity_label_y = y;
+    y += px(18.0, dpi, 1.0);
+    let opacity_slider = RectF { x: x + slider_pad, y, w: inner_w - slider_pad * 2.0, h: slider_h };
+    y += slider_h + px(6.0, dpi, 1.0);
+
+    let div1 = y;
+    y += px(5.0, dpi, 1.0);
+
+    let row_h = px(27.0, dpi, 1.0);
     let row_gap = px(1.5, dpi, 1.0);
     let next_row = |yy: &mut f32| -> RectF {
         let r = RectF { x, y: *yy, w: inner_w, h: row_h };
@@ -685,11 +780,8 @@ fn compute_options_layout(dpi: u32) -> OptionsLayout {
         r
     };
 
-    let rename = next_row(&mut y);
-    y += px(3.0, dpi, 1.0);
-    let div1 = y;
-    y += px(5.0, dpi, 1.0);
-
+    let show_bg = next_row(&mut y);
+    let always_on_top = next_row(&mut y);
     let show_number = next_row(&mut y);
     let show_arrows = next_row(&mut y);
     let vertical = next_row(&mut y);
@@ -718,11 +810,13 @@ fn compute_options_layout(dpi: u32) -> OptionsLayout {
         win_h,
         card,
         header_y,
-        seg_s,
-        seg_m,
-        seg_l,
-        rename,
+        size_label_y,
+        size_slider,
+        opacity_label_y,
+        opacity_slider,
         div1,
+        show_bg,
+        always_on_top,
         show_number,
         show_arrows,
         vertical,
@@ -740,14 +834,14 @@ fn compute_options_layout(dpi: u32) -> OptionsLayout {
 fn hit_options(l: &OptionsLayout, x: i32, y: i32) -> OptHit {
     let fx = x as f32;
     let fy = y as f32;
-    if l.seg_s.contains(fx, fy) {
-        OptHit::SizeSmall
-    } else if l.seg_m.contains(fx, fy) {
-        OptHit::SizeMedium
-    } else if l.seg_l.contains(fx, fy) {
-        OptHit::SizeLarge
-    } else if l.rename.contains(fx, fy) {
-        OptHit::Rename
+    if l.size_slider.contains(fx, fy) {
+        OptHit::SizeSlider
+    } else if l.opacity_slider.contains(fx, fy) {
+        OptHit::OpacitySlider
+    } else if l.show_bg.contains(fx, fy) {
+        OptHit::ShowBackground
+    } else if l.always_on_top.contains(fx, fy) {
+        OptHit::AlwaysOnTop
     } else if l.show_number.contains(fx, fy) {
         OptHit::ShowNumber
     } else if l.show_arrows.contains(fx, fy) {
@@ -771,6 +865,13 @@ fn hit_options(l: &OptionsLayout, x: i32, y: i32) -> OptHit {
     }
 }
 
+fn slider_ratio(r: RectF, x: i32) -> f32 {
+    if r.w <= 1.0 {
+        return 0.0;
+    }
+    ((x as f32 - r.x) / r.w).clamp(0.0, 1.0)
+}
+
 fn render_options(st: &AppState) {
     if !st.options_open {
         return;
@@ -778,13 +879,13 @@ fn render_options(st: &AppState) {
     let l = compute_options_layout(st.dpi);
     let Some(surf) = Surface::new(l.win_w, l.win_h) else { return };
     let pal = &st.palette;
+    let card_a = scale_alpha(250, st.settings.effective_opacity().max(55));
     let r_card = px(12.0, st.dpi, 1.0);
     let r_row = px(7.0, st.dpi, 1.0);
     let s1 = px(1.0, st.dpi, 1.0).max(1.0);
 
-    // Shadow + card
     surf.draw_shadow(l.card.x, l.card.y, l.card.w, l.card.h, r_card, pal.dark);
-    surf.fill_round_rect(l.card.x, l.card.y, l.card.w, l.card.h, r_card, argb_rgb(250, pal.card));
+    surf.fill_round_rect(l.card.x, l.card.y, l.card.w, l.card.h, r_card, argb_rgb(card_a, pal.card));
     let border_col = if pal.dark { mix_rgb(pal.border, pal.text, 0.08) } else { pal.border };
     surf.stroke_round_rect(l.card.x, l.card.y, l.card.w, l.card.h, r_card, s1, argb_rgb(235, border_col));
 
@@ -794,7 +895,7 @@ fn render_options(st: &AppState) {
         &pal.font,
         px(11.6, st.dpi, 1.0),
         true,
-        l.card.x + px(13.0, st.dpi, 1.0),
+        l.card.x + px(15.0, st.dpi, 1.0),
         l.header_y,
         px(120.0, st.dpi, 1.0),
         px(20.0, st.dpi, 1.0),
@@ -810,90 +911,82 @@ fn render_options(st: &AppState) {
         &pal.font,
         px(10.5, st.dpi, 1.0),
         false,
-        l.card.x + l.card.w - px(46.0, st.dpi, 1.0),
+        l.card.x + l.card.w - px(48.0, st.dpi, 1.0),
         l.header_y,
         px(36.0, st.dpi, 1.0),
         px(20.0, st.dpi, 1.0),
         argb_rgb(210, pal.muted),
     );
 
-    // Segmented Size control row
-    surf.draw_text_left(
+    // Helper for crisp anti-aliased sliders
+    let draw_slider = |label: &str, value_text: &str, label_y: f32, r: RectF, t: f32, active: bool| {
+        let t = t.clamp(0.0, 1.0);
+        surf.draw_text_left(
+            label,
+            &pal.font,
+            px(11.2, st.dpi, 1.0),
+            false,
+            l.card.x + px(15.0, st.dpi, 1.0),
+            label_y,
+            px(110.0, st.dpi, 1.0),
+            px(16.0, st.dpi, 1.0),
+            argb_rgb(235, pal.muted),
+        );
+        surf.draw_text_center(
+            value_text,
+            &pal.font,
+            px(10.6, st.dpi, 1.0),
+            true,
+            l.card.x + l.card.w - px(58.0, st.dpi, 1.0),
+            label_y,
+            px(46.0, st.dpi, 1.0),
+            px(16.0, st.dpi, 1.0),
+            argb_rgb(245, pal.text),
+        );
+        let track_h = px(4.5, st.dpi, 1.0);
+        let track_y = r.cy() - track_h * 0.5;
+        let track_col = argb_rgb(if pal.dark { 135 } else { 180 }, pal.border);
+        surf.fill_round_rect(r.x, track_y, r.w, track_h, track_h * 0.5, track_col);
+        let fill_w = (r.w * t).max(track_h);
+        surf.fill_round_rect(r.x, track_y, fill_w, track_h, track_h * 0.5, argb_rgb(255, pal.accent));
+
+        let knob_d = px(if active { 14.0 } else { 12.5 }, st.dpi, 1.0);
+        let knob_x = r.x + r.w * t - knob_d * 0.5;
+        let knob_y = r.cy() - knob_d * 0.5;
+        surf.fill_ellipse(knob_x, knob_y, knob_d, knob_d, argb_rgb(255, pal.accent));
+        let inner_d = knob_d - px(4.5, st.dpi, 1.0);
+        surf.fill_ellipse(
+            knob_x + (knob_d - inner_d) * 0.5,
+            knob_y + (knob_d - inner_d) * 0.5,
+            inner_d,
+            inner_d,
+            argb_rgb(255, pal.accent_text),
+        );
+    };
+
+    let sc = st.settings.effective_scale();
+    let sc_t = (sc - SCALE_MIN) / (SCALE_MAX - SCALE_MIN);
+    draw_slider(
         "Size",
-        &pal.font,
-        px(11.6, st.dpi, 1.0),
-        false,
-        l.card.x + px(13.0, st.dpi, 1.0),
-        l.seg_s.y,
-        px(70.0, st.dpi, 1.0),
-        l.seg_s.h,
-        argb_rgb(240, pal.muted),
-    );
-    let seg_track_bg = mix_rgb(pal.card, pal.text, if pal.dark { 0.06 } else { 0.05 });
-    let track_r = px(7.0, st.dpi, 1.0);
-    surf.fill_round_rect(
-        l.seg_s.x - px(2.0, st.dpi, 1.0),
-        l.seg_s.y,
-        l.seg_s.w * 3.0 + px(4.0, st.dpi, 1.0),
-        l.seg_s.h,
-        track_r,
-        argb_rgb(245, seg_track_bg),
-    );
-    let segs = [
-        (l.seg_s, "S", PillSize::Small, OptHit::SizeSmall),
-        (l.seg_m, "M", PillSize::Medium, OptHit::SizeMedium),
-        (l.seg_l, "L", PillSize::Large, OptHit::SizeLarge),
-    ];
-    for (r, label, size, hit) in segs {
-        let active = st.settings.size == size;
-        let hov = st.options_hover == hit;
-        if active {
-            surf.fill_round_rect(
-                r.x + px(1.0, st.dpi, 1.0),
-                r.y + px(2.0, st.dpi, 1.0),
-                r.w - px(2.0, st.dpi, 1.0),
-                r.h - px(4.0, st.dpi, 1.0),
-                px(5.5, st.dpi, 1.0),
-                argb_rgb(255, pal.accent),
-            );
-        } else if hov {
-            surf.fill_round_rect(
-                r.x + px(1.0, st.dpi, 1.0),
-                r.y + px(2.0, st.dpi, 1.0),
-                r.w - px(2.0, st.dpi, 1.0),
-                r.h - px(4.0, st.dpi, 1.0),
-                px(5.5, st.dpi, 1.0),
-                argb_rgb(220, pal.hover),
-            );
-        }
-        let tc = if active { argb_rgb(255, pal.accent_text) } else { argb_rgb(235, pal.text) };
-        surf.draw_text_center(label, &pal.font, px(10.8, st.dpi, 1.0), active, r.x, r.y, r.w, r.h, tc);
-    }
-
-    // Rename row with pencil icon
-    if st.options_hover == OptHit::Rename {
-        surf.fill_round_rect(l.rename.x, l.rename.y, l.rename.w, l.rename.h, r_row, argb_rgb(230, pal.hover));
-    }
-    surf.draw_pencil(
-        l.rename.x + px(15.0, st.dpi, 1.0),
-        l.rename.cy(),
-        px(11.0, st.dpi, 1.0),
-        px(1.3, st.dpi, 1.0).max(1.0),
-        argb_rgb(235, pal.text),
-    );
-    surf.draw_text_left(
-        "Rename desktop…",
-        &pal.font,
-        px(11.6, st.dpi, 1.0),
-        false,
-        l.rename.x + px(30.0, st.dpi, 1.0),
-        l.rename.y,
-        l.rename.w - px(38.0, st.dpi, 1.0),
-        l.rename.h,
-        argb_rgb(255, pal.text),
+        &format!("{}%", (sc * 100.0).round() as i32),
+        l.size_label_y,
+        l.size_slider,
+        sc_t,
+        st.active_slider == ActiveSlider::Size || st.options_hover == OptHit::SizeSlider,
     );
 
-    // Helper for toggle rows with smooth pill switch on the right
+    let op = st.settings.effective_opacity();
+    let op_t = (op as f32 - OPACITY_MIN) / (OPACITY_MAX - OPACITY_MIN);
+    draw_slider(
+        "Opacity",
+        &format!("{op}%"),
+        l.opacity_label_y,
+        l.opacity_slider,
+        op_t,
+        st.active_slider == ActiveSlider::Opacity || st.options_hover == OptHit::OpacitySlider,
+    );
+
+    // Toggle row helper
     let draw_toggle = |r: RectF, label: &str, on: bool, hit: OptHit| {
         if st.options_hover == hit {
             surf.fill_round_rect(r.x, r.y, r.w, r.h, r_row, argb_rgb(230, pal.hover));
@@ -902,7 +995,7 @@ fn render_options(st: &AppState) {
         surf.draw_text_left(
             label,
             &pal.font,
-            px(11.5, st.dpi, 1.0),
+            px(11.4, st.dpi, 1.0),
             false,
             r.x + px(8.0, st.dpi, 1.0),
             r.y,
@@ -910,7 +1003,6 @@ fn render_options(st: &AppState) {
             r.h,
             tc,
         );
-        // Mini pill switch
         let sw_w = px(28.0, st.dpi, 1.0);
         let sw_h = px(15.0, st.dpi, 1.0);
         let sw_x = r.x + r.w - sw_w - px(7.0, st.dpi, 1.0);
@@ -945,6 +1037,8 @@ fn render_options(st: &AppState) {
     };
 
     draw_div(l.div1);
+    draw_toggle(l.show_bg, "Show background", st.settings.show_background, OptHit::ShowBackground);
+    draw_toggle(l.always_on_top, "Always on top", st.settings.always_on_top, OptHit::AlwaysOnTop);
     draw_toggle(l.show_number, "Show desktop number", st.settings.show_number, OptHit::ShowNumber);
     draw_toggle(l.show_arrows, "Show prev/next arrows", st.settings.show_arrows, OptHit::ShowArrows);
     draw_toggle(l.vertical, "Vertical layout", st.settings.orientation == Orientation::Vertical, OptHit::ToggleVertical);
@@ -956,7 +1050,6 @@ fn render_options(st: &AppState) {
     draw_toggle(l.exit_rf, "Exit with rustyfiles", st.settings.exit_with_rustyfiles, OptHit::ExitRf);
 
     draw_div(l.div3);
-    // Reset position
     if st.options_hover == OptHit::ResetPos {
         surf.fill_round_rect(l.reset_pos.x, l.reset_pos.y, l.reset_pos.w, l.reset_pos.h, r_row, argb_rgb(230, pal.hover));
     }
@@ -970,7 +1063,7 @@ fn render_options(st: &AppState) {
     surf.draw_text_left(
         "Reset position",
         &pal.font,
-        px(11.5, st.dpi, 1.0),
+        px(11.4, st.dpi, 1.0),
         false,
         l.reset_pos.x + px(30.0, st.dpi, 1.0),
         l.reset_pos.y,
@@ -979,7 +1072,6 @@ fn render_options(st: &AppState) {
         argb_rgb(250, pal.text),
     );
 
-    // Quit
     let quit_hov = st.options_hover == OptHit::Quit;
     if quit_hov {
         surf.fill_round_rect(
@@ -1002,7 +1094,7 @@ fn render_options(st: &AppState) {
     surf.draw_text_left(
         "Quit",
         &pal.font,
-        px(11.5, st.dpi, 1.0),
+        px(11.4, st.dpi, 1.0),
         false,
         l.quit.x + px(30.0, st.dpi, 1.0),
         l.quit.y,
@@ -1027,6 +1119,16 @@ fn anchor_above_pill(pill_hwnd: HWND, win_w: i32, win_h: i32, dpi: u32, orientat
     clamp_to_screen(raw_x, raw_y, win_w, win_h)
 }
 
+fn set_dismiss_timer(pill_hwnd: HWND, active: bool) {
+    unsafe {
+        if active {
+            let _ = SetTimer(Some(pill_hwnd), TIMER_DISMISS, DISMISS_MS, None);
+        } else {
+            let _ = KillTimer(Some(pill_hwnd), TIMER_DISMISS);
+        }
+    }
+}
+
 fn take_hide_popup(st: &mut AppState) -> Option<HWND> {
     if st.popup_open {
         st.popup_open = false;
@@ -1043,6 +1145,7 @@ fn take_hide_options(st: &mut AppState) -> Option<HWND> {
     if st.options_open {
         st.options_open = false;
         st.options_hover = OptHit::None;
+        st.active_slider = ActiveSlider::None;
         st.last_options_close_ms = now_ms();
         Some(st.options_hwnd)
     } else {
@@ -1050,28 +1153,35 @@ fn take_hide_options(st: &mut AppState) -> Option<HWND> {
     }
 }
 
-fn do_hide(hwnd: Option<HWND>) {
+fn do_hide(hwnd: Option<HWND>, pill_hwnd: HWND, any_still_open: bool) {
     if let Some(h) = hwnd {
         unsafe {
             let _ = ShowWindow(h, SW_HIDE);
         }
+    }
+    if !any_still_open {
+        set_dismiss_timer(pill_hwnd, false);
     }
 }
 
 fn toggle_popup() {
     let mut should_show = false;
     let mut popup_hwnd = HWND::default();
+    let mut pill_hwnd = HWND::default();
     let mut to_hide_popup = None;
     let mut to_hide_options = None;
+    let mut any_open = false;
+
     STATE.with(|s| {
         let Ok(mut b) = s.try_borrow_mut() else { return };
         let Some(st) = b.as_mut() else { return };
+        pill_hwnd = st.pill_hwnd;
         if st.popup_open {
             to_hide_popup = take_hide_popup(st);
+            any_open = st.popup_open || st.options_open;
             return;
         }
-        // Avoid immediately re-opening if clicking the center pill just dismissed the popup
-        if now_ms().saturating_sub(st.last_popup_close_ms) < 180 {
+        if now_ms().saturating_sub(st.last_popup_close_ms) < 200 {
             return;
         }
         to_hide_options = take_hide_options(st);
@@ -1080,14 +1190,19 @@ fn toggle_popup() {
         st.popup_pos = anchor_above_pill(st.pill_hwnd, l.win_w, l.win_h, st.dpi, st.settings.orientation);
         st.popup_open = true;
         st.popup_hover = PopupHit::None;
+        st.last_popup_open_ms = now_ms();
+        st.prev_mouse_down = true;
         render_pill(st, None);
         render_popup(st);
         popup_hwnd = st.popup_hwnd;
         should_show = true;
+        any_open = true;
     });
-    do_hide(to_hide_popup);
-    do_hide(to_hide_options);
+
+    do_hide(to_hide_popup, pill_hwnd, any_open);
+    do_hide(to_hide_options, pill_hwnd, any_open);
     if should_show {
+        set_dismiss_timer(pill_hwnd, true);
         unsafe {
             let _ = SetWindowPos(popup_hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
             let _ = ShowWindow(popup_hwnd, SW_SHOW);
@@ -1100,16 +1215,21 @@ fn toggle_popup() {
 fn toggle_options() {
     let mut should_show = false;
     let mut options_hwnd = HWND::default();
+    let mut pill_hwnd = HWND::default();
     let mut to_hide_popup = None;
     let mut to_hide_options = None;
+    let mut any_open = false;
+
     STATE.with(|s| {
         let Ok(mut b) = s.try_borrow_mut() else { return };
         let Some(st) = b.as_mut() else { return };
+        pill_hwnd = st.pill_hwnd;
         if st.options_open {
             to_hide_options = take_hide_options(st);
+            any_open = st.popup_open || st.options_open;
             return;
         }
-        if now_ms().saturating_sub(st.last_options_close_ms) < 180 {
+        if now_ms().saturating_sub(st.last_options_close_ms) < 200 {
             return;
         }
         to_hide_popup = take_hide_popup(st);
@@ -1118,13 +1238,19 @@ fn toggle_options() {
         st.options_pos = anchor_above_pill(st.pill_hwnd, l.win_w, l.win_h, st.dpi, st.settings.orientation);
         st.options_open = true;
         st.options_hover = OptHit::None;
+        st.active_slider = ActiveSlider::None;
+        st.last_options_open_ms = now_ms();
+        st.prev_mouse_down = true;
         render_options(st);
         options_hwnd = st.options_hwnd;
         should_show = true;
+        any_open = true;
     });
-    do_hide(to_hide_popup);
-    do_hide(to_hide_options);
+
+    do_hide(to_hide_popup, pill_hwnd, any_open);
+    do_hide(to_hide_options, pill_hwnd, any_open);
     if should_show {
+        set_dismiss_timer(pill_hwnd, true);
         unsafe {
             let _ = SetWindowPos(options_hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
             let _ = ShowWindow(options_hwnd, SW_SHOW);
@@ -1132,6 +1258,68 @@ fn toggle_options() {
             let _ = SetFocus(Some(options_hwnd));
         }
     }
+}
+
+fn on_dismiss_timer() {
+    let down = unsafe {
+        ((GetAsyncKeyState(VK_LBUTTON) as u16) & 0x8000) != 0
+            || ((GetAsyncKeyState(VK_RBUTTON) as u16) & 0x8000) != 0
+    };
+    let mut pt = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut pt) };
+
+    let mut pill_hwnd = HWND::default();
+    let mut hide_pop = None;
+    let mut hide_opt = None;
+    let mut any_open = false;
+
+    STATE.with(|s| {
+        let Ok(mut b) = s.try_borrow_mut() else { return };
+        let Some(st) = b.as_mut() else { return };
+        pill_hwnd = st.pill_hwnd;
+        let just_pressed = down && !st.prev_mouse_down;
+        st.prev_mouse_down = down;
+
+        if !st.popup_open && !st.options_open {
+            return;
+        }
+        if !just_pressed {
+            any_open = true;
+            return;
+        }
+        // Ignore clicks during the brief opening grace window.
+        if st.popup_open && now_ms().saturating_sub(st.last_popup_open_ms) < 160 {
+            any_open = true;
+            return;
+        }
+        if st.options_open && now_ms().saturating_sub(st.last_options_open_ms) < 160 {
+            any_open = true;
+            return;
+        }
+
+        let mut pill_rect = RECT::default();
+        let _ = unsafe { GetWindowRect(st.pill_hwnd, &mut pill_rect) };
+        let in_pill = pt_in_rect(pt, pill_rect);
+
+        if st.popup_open {
+            let mut pop_rect = RECT::default();
+            let _ = unsafe { GetWindowRect(st.popup_hwnd, &mut pop_rect) };
+            if !pt_in_rect(pt, pop_rect) && !in_pill {
+                hide_pop = take_hide_popup(st);
+            }
+        }
+        if st.options_open {
+            let mut opt_rect = RECT::default();
+            let _ = unsafe { GetWindowRect(st.options_hwnd, &mut opt_rect) };
+            if !pt_in_rect(pt, opt_rect) && !in_pill {
+                hide_opt = take_hide_options(st);
+            }
+        }
+        any_open = st.popup_open || st.options_open;
+    });
+
+    do_hide(hide_pop, pill_hwnd, any_open);
+    do_hide(hide_opt, pill_hwnd, any_open);
 }
 
 unsafe fn show_rename_dialog(parent: HWND, current_name: &str) -> Option<String> {
@@ -1209,7 +1397,7 @@ unsafe fn show_rename_dialog(parent: HWND, current_name: &str) -> Option<String>
         )
     };
     unsafe {
-        let _ = SendMessageW(edit, 0x0030, Some(WPARAM(font.0 as usize)), Some(LPARAM(1))); // WM_SETFONT
+        let _ = SendMessageW(edit, 0x0030, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
     }
 
     let ok_btn = unsafe {
@@ -1256,7 +1444,7 @@ unsafe fn show_rename_dialog(parent: HWND, current_name: &str) -> Option<String>
     unsafe {
         let _ = SetForegroundWindow(dlg);
         let _ = SetFocus(Some(edit));
-        let _ = SendMessageW(edit, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1))); // EM_SETSEL
+        let _ = SendMessageW(edit, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
     }
 
     let mut msg = MSG::default();
@@ -1273,7 +1461,7 @@ unsafe fn show_rename_dialog(parent: HWND, current_name: &str) -> Option<String>
             let _ = unsafe { TranslateMessage(&msg) };
             unsafe { DispatchMessageW(&msg) };
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(12));
+            std::thread::sleep(Duration::from_millis(12));
         }
     }
     unsafe { let _ = DeleteObject(font.into()); }
@@ -1286,9 +1474,9 @@ unsafe extern "system" fn rename_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             let pal = STATE.with(|s| {
-                s.borrow()
-                    .as_ref()
-                    .map(|a| a.palette.clone())
+                s.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|a| a.palette.clone()))
                     .unwrap_or_else(Palette::dark_default)
             });
             let brush = unsafe { CreateSolidBrush(COLORREF(pal.card.colorref())) };
@@ -1332,9 +1520,9 @@ unsafe extern "system" fn rename_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wp.0 as *mut _);
             let pal = STATE.with(|s| {
-                s.borrow()
-                    .as_ref()
-                    .map(|a| a.palette.clone())
+                s.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|a| a.palette.clone()))
                     .unwrap_or_else(Palette::dark_default)
             });
             let edit_bg = mix_rgb(pal.card, pal.text, if pal.dark { 0.06 } else { 0.04 });
@@ -1377,6 +1565,8 @@ fn on_timer() {
     let mut show_change: Option<bool> = None;
     let mut to_hide_popup = None;
     let mut to_hide_options = None;
+    let mut any_open = false;
+    let mut reassert_topmost = false;
 
     STATE.with(|s| {
         let Ok(mut borrow) = s.try_borrow_mut() else { return };
@@ -1417,6 +1607,15 @@ fn on_timer() {
             }
         }
 
+        if st.settings.always_on_top
+            && st.pill_visible
+            && !st.popup_open
+            && !st.options_open
+            && st.tick_count % TOPMOST_CHECK_EVERY == 0
+        {
+            reassert_topmost = true;
+        }
+
         if (st.watch_rustyfiles || st.settings.exit_with_rustyfiles)
             && st.tick_count % RF_CHECK_EVERY == 0
         {
@@ -1436,16 +1635,19 @@ fn on_timer() {
                 show_change = Some(false);
             }
         }
+        any_open = st.popup_open || st.options_open;
     });
 
-    do_hide(to_hide_popup);
-    do_hide(to_hide_options);
+    do_hide(to_hide_popup, pill_hwnd, any_open);
+    do_hide(to_hide_options, pill_hwnd, any_open);
     if should_quit {
         unsafe { PostQuitMessage(0) };
         return;
     }
     if let Some(vis) = show_change {
         let _ = unsafe { ShowWindow(pill_hwnd, if vis { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+    } else if reassert_topmost {
+        apply_zorder(pill_hwnd, true);
     }
 }
 
@@ -1461,7 +1663,8 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_DPICHANGED => {
             let new_dpi = (wp.0 & 0xFFFF) as u32;
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                let Ok(mut b) = s.try_borrow_mut() else { return };
+                if let Some(st) = b.as_mut() {
                     st.dpi = new_dpi.max(96);
                     render_pill(st, None);
                     if st.popup_open {
@@ -1482,7 +1685,8 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let x = (lp.0 & 0xFFFF) as i16 as i32;
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                let Ok(mut b) = s.try_borrow_mut() else { return };
+                if let Some(st) = b.as_mut() {
                     if st.dragging && !st.settings.lock_position {
                         let mut cur = POINT::default();
                         let _ = unsafe { GetCursorPos(&mut cur) };
@@ -1494,8 +1698,9 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                         if st.drag_moved {
                             let nx = st.drag_start_win.x + dx;
                             let ny = st.drag_start_win.y + dy;
+                            let z = if st.settings.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
                             let _ = unsafe {
-                                SetWindowPos(hwnd, Some(HWND_TOPMOST), nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
+                                SetWindowPos(hwnd, Some(z), nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
                             };
                         }
                         return;
@@ -1519,7 +1724,8 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_MOUSELEAVE => {
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut()
+                let Ok(mut b) = s.try_borrow_mut() else { return };
+                if let Some(st) = b.as_mut()
                     && st.hover != Zone::None
                 {
                     st.hover = Zone::None;
@@ -1533,7 +1739,8 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
             unsafe { SetCapture(hwnd) };
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                let Ok(mut b) = s.try_borrow_mut() else { return };
+                if let Some(st) = b.as_mut() {
                     let l = compute_pill_layout(&st.settings, st.dpi);
                     st.pressed = hit_pill(&l, x, y);
                     st.dragging = !st.settings.lock_position;
@@ -1551,7 +1758,8 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let _ = unsafe { ReleaseCapture() };
             let mut action = Zone::None;
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                let Ok(mut b) = s.try_borrow_mut() else { return };
+                if let Some(st) = b.as_mut() {
                     if st.drag_moved {
                         let mut wr = RECT::default();
                         let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
@@ -1586,6 +1794,8 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_TIMER => {
             if wp.0 == TIMER_POLL {
                 on_timer();
+            } else if wp.0 == TIMER_DISMISS {
+                on_dismiss_timer();
             }
             LRESULT(0)
         }
@@ -1601,21 +1811,33 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
     match msg {
         WM_ACTIVATE => {
             if (wp.0 & 0xFFFF) == WA_INACTIVE {
+                let mut pill_hwnd = HWND::default();
+                let mut any_open = false;
                 let to_hide = STATE.with(|s| {
                     let Ok(mut b) = s.try_borrow_mut() else { return None };
-                    b.as_mut().and_then(take_hide_popup)
+                    let st = b.as_mut()?;
+                    pill_hwnd = st.pill_hwnd;
+                    let h = take_hide_popup(st);
+                    any_open = st.popup_open || st.options_open;
+                    h
                 });
-                do_hide(to_hide);
+                do_hide(to_hide, pill_hwnd, any_open);
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
             if wp.0 == VK_ESCAPE {
+                let mut pill_hwnd = HWND::default();
+                let mut any_open = false;
                 let to_hide = STATE.with(|s| {
                     let Ok(mut b) = s.try_borrow_mut() else { return None };
-                    b.as_mut().and_then(take_hide_popup)
+                    let st = b.as_mut()?;
+                    pill_hwnd = st.pill_hwnd;
+                    let h = take_hide_popup(st);
+                    any_open = st.popup_open || st.options_open;
+                    h
                 });
-                do_hide(to_hide);
+                do_hide(to_hide, pill_hwnd, any_open);
             }
             LRESULT(0)
         }
@@ -1663,37 +1885,77 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             let mut cur_idx = 0;
             let mut total = 1;
             let mut to_hide = None;
+            let mut pill_hwnd = HWND::default();
+            let mut any_open = false;
+            let mut rename_target: Option<(String, String)> = None;
+
             let hit = STATE.with(|s| {
                 let Ok(mut b) = s.try_borrow_mut() else { return PopupHit::None };
                 let Some(st) = b.as_mut() else { return PopupHit::None };
+                pill_hwnd = st.pill_hwnd;
                 cur_idx = st.snapshot.current_index;
                 total = st.snapshot.items.len().max(1);
                 let l = compute_popup_layout(&st.snapshot, st.dpi);
                 let h = hit_popup(&l, x, y);
-                if matches!(h, PopupHit::TaskView | PopupHit::Row(_)) {
-                    to_hide = take_hide_popup(st);
+                match h {
+                    PopupHit::TaskView | PopupHit::Row(_) | PopupHit::Prev | PopupHit::Next => {
+                        to_hide = take_hide_popup(st);
+                    }
+                    PopupHit::RenameRow(idx) => {
+                        if let Some(entry) = st.snapshot.items.get(idx) {
+                            rename_target = Some((entry.guid.clone(), entry.display_name()));
+                        }
+                        to_hide = take_hide_popup(st);
+                    }
+                    _ => {}
                 }
+                any_open = st.popup_open || st.options_open;
                 h
             });
-            do_hide(to_hide);
+
+            do_hide(to_hide, pill_hwnd, any_open);
+
             match hit {
                 PopupHit::Prev if cur_idx > 0 => {
-                    desktops::previous_desktop();
+                    desktops::jump_to(cur_idx, cur_idx - 1);
                 }
                 PopupHit::Next if cur_idx + 1 < total => {
-                    desktops::next_desktop();
+                    desktops::jump_to(cur_idx, cur_idx + 1);
                 }
                 PopupHit::Row(idx) => {
                     desktops::jump_to(cur_idx, idx);
                 }
+                PopupHit::RenameRow(_) => {
+                    if let Some((guid, current_name)) = rename_target
+                        && let Some(new_name) = unsafe { show_rename_dialog(pill_hwnd, &current_name) }
+                    {
+                        desktops::rename_desktop(&guid, &new_name);
+                        STATE.with(|s| {
+                            let Ok(mut b) = s.try_borrow_mut() else { return };
+                            if let Some(st) = b.as_mut() {
+                                st.snapshot = desktops::read_snapshot();
+                                render_pill(st, None);
+                            }
+                        });
+                    }
+                }
                 PopupHit::CloseRow(_) if total > 1 => {
-                    desktops::close_desktop();
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(25));
+                        desktops::close_desktop();
+                    });
                 }
                 PopupHit::NewDesktop => {
-                    desktops::new_desktop();
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(25));
+                        desktops::new_desktop();
+                    });
                 }
                 PopupHit::TaskView => {
-                    desktops::task_view();
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(35));
+                        desktops::task_view();
+                    });
                 }
                 _ => {}
             }
@@ -1703,25 +1965,85 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
     }
 }
 
+fn apply_slider_value(st: &mut AppState, slider: ActiveSlider, x: i32) {
+    let l = compute_options_layout(st.dpi);
+    match slider {
+        ActiveSlider::Size => {
+            let t = slider_ratio(l.size_slider, x);
+            let sc = ((SCALE_MIN + t * (SCALE_MAX - SCALE_MIN)) * 100.0).round() / 100.0;
+            st.settings.scale = Some(sc.clamp(SCALE_MIN, SCALE_MAX));
+            render_pill(st, None);
+            render_options(st);
+        }
+        ActiveSlider::Opacity => {
+            let t = slider_ratio(l.opacity_slider, x);
+            let op = (OPACITY_MIN + t * (OPACITY_MAX - OPACITY_MIN)).round() as u8;
+            st.settings.opacity = op.clamp(OPACITY_MIN as u8, OPACITY_MAX as u8);
+            render_pill(st, None);
+            render_options(st);
+        }
+        ActiveSlider::None => {}
+    }
+}
+
 unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ACTIVATE => {
             if (wp.0 & 0xFFFF) == WA_INACTIVE {
+                let mut pill_hwnd = HWND::default();
+                let mut any_open = false;
                 let to_hide = STATE.with(|s| {
                     let Ok(mut b) = s.try_borrow_mut() else { return None };
-                    b.as_mut().and_then(take_hide_options)
+                    let st = b.as_mut()?;
+                    pill_hwnd = st.pill_hwnd;
+                    let h = take_hide_options(st);
+                    any_open = st.popup_open || st.options_open;
+                    h
                 });
-                do_hide(to_hide);
+                do_hide(to_hide, pill_hwnd, any_open);
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
             if wp.0 == VK_ESCAPE {
+                let mut pill_hwnd = HWND::default();
+                let mut any_open = false;
                 let to_hide = STATE.with(|s| {
                     let Ok(mut b) = s.try_borrow_mut() else { return None };
-                    b.as_mut().and_then(take_hide_options)
+                    let st = b.as_mut()?;
+                    pill_hwnd = st.pill_hwnd;
+                    let h = take_hide_options(st);
+                    any_open = st.popup_open || st.options_open;
+                    h
                 });
-                do_hide(to_hide);
+                do_hide(to_hide, pill_hwnd, any_open);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lp.0 & 0xFFFF) as i16 as i32;
+            let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut captured = false;
+            STATE.with(|s| {
+                let Ok(mut b) = s.try_borrow_mut() else { return };
+                let Some(st) = b.as_mut() else { return };
+                let l = compute_options_layout(st.dpi);
+                match hit_options(&l, x, y) {
+                    OptHit::SizeSlider => {
+                        st.active_slider = ActiveSlider::Size;
+                        apply_slider_value(st, ActiveSlider::Size, x);
+                        captured = true;
+                    }
+                    OptHit::OpacitySlider => {
+                        st.active_slider = ActiveSlider::Opacity;
+                        apply_slider_value(st, ActiveSlider::Opacity, x);
+                        captured = true;
+                    }
+                    _ => {}
+                }
+            });
+            if captured {
+                unsafe { SetCapture(hwnd) };
             }
             LRESULT(0)
         }
@@ -1733,6 +2055,11 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
                 if let Some(st) = b.as_mut()
                     && st.options_open
                 {
+                    if st.active_slider != ActiveSlider::None {
+                        let sl = st.active_slider;
+                        apply_slider_value(st, sl, x);
+                        return;
+                    }
                     let l = compute_options_layout(st.dpi);
                     let h = hit_options(&l, x, y);
                     if h != st.options_hover {
@@ -1755,6 +2082,7 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
                 let Ok(mut b) = s.try_borrow_mut() else { return };
                 if let Some(st) = b.as_mut()
                     && st.options_open
+                    && st.active_slider == ActiveSlider::None
                     && st.options_hover != OptHit::None
                 {
                     st.options_hover = OptHit::None;
@@ -1766,26 +2094,36 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
         WM_LBUTTONUP => {
             let x = (lp.0 & 0xFFFF) as i16 as i32;
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
-            let mut do_rename = false;
             let mut do_quit = false;
             let mut pill_hwnd = HWND::default();
             let mut to_hide = None;
+            let mut any_open = false;
+            let mut finished_slider = false;
+            let mut changed_topmost: Option<bool> = None;
 
             STATE.with(|s| {
                 let Ok(mut b) = s.try_borrow_mut() else { return };
                 let Some(st) = b.as_mut() else { return };
                 pill_hwnd = st.pill_hwnd;
+
+                if st.active_slider != ActiveSlider::None {
+                    st.active_slider = ActiveSlider::None;
+                    finished_slider = true;
+                    settings::save(&st.settings);
+                    render_options(st);
+                    any_open = true;
+                    return;
+                }
+
                 let l = compute_options_layout(st.dpi);
                 let h = hit_options(&l, x, y);
                 let mut move_to: Option<(i32, i32)> = None;
                 match h {
-                    OptHit::SizeSmall => st.settings.size = PillSize::Small,
-                    OptHit::SizeMedium => st.settings.size = PillSize::Medium,
-                    OptHit::SizeLarge => st.settings.size = PillSize::Large,
-                    OptHit::Rename => {
-                        to_hide = take_hide_options(st);
-                        do_rename = true;
-                        return;
+                    OptHit::SizeSlider | OptHit::OpacitySlider => return,
+                    OptHit::ShowBackground => st.settings.show_background = !st.settings.show_background,
+                    OptHit::AlwaysOnTop => {
+                        st.settings.always_on_top = !st.settings.always_on_top;
+                        changed_topmost = Some(st.settings.always_on_top);
                     }
                     OptHit::ShowNumber => st.settings.show_number = !st.settings.show_number,
                     OptHit::ShowArrows => st.settings.show_arrows = !st.settings.show_arrows,
@@ -1825,25 +2163,18 @@ unsafe extern "system" fn options_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
                 if st.options_open {
                     render_options(st);
                 }
+                any_open = st.popup_open || st.options_open;
             });
 
-            do_hide(to_hide);
+            if finished_slider {
+                let _ = unsafe { ReleaseCapture() };
+            }
+            if let Some(top) = changed_topmost {
+                apply_zorder(pill_hwnd, top);
+            }
+            do_hide(to_hide, pill_hwnd, any_open);
             if do_quit {
                 unsafe { PostQuitMessage(0) };
-            } else if do_rename {
-                let snap = desktops::read_snapshot();
-                if let Some(cur) = snap.items.get(snap.current_index)
-                    && let Some(name) = unsafe { show_rename_dialog(pill_hwnd, &cur.display_name()) }
-                {
-                    desktops::rename_desktop(&cur.guid, &name);
-                    STATE.with(|s| {
-                        let Ok(mut b) = s.try_borrow_mut() else { return };
-                        if let Some(st) = b.as_mut() {
-                            st.snapshot = desktops::read_snapshot();
-                            render_pill(st, None);
-                        }
-                    });
-                }
             }
             LRESULT(0)
         }
@@ -1887,6 +2218,7 @@ fn main() {
     let watch_rustyfiles = watch_arg || cfg.start_with_rustyfiles;
     let rf_up = autostart::is_rustyfiles_running();
     let pill_visible = !watch_rustyfiles || rf_up;
+    let init_topmost = cfg.always_on_top;
 
     if cfg.start_with_windows || cfg.start_with_rustyfiles {
         autostart::sync_run_entry(cfg.start_with_windows, cfg.start_with_rustyfiles);
@@ -1922,9 +2254,11 @@ fn main() {
         });
     }
 
+    let pill_ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        | if init_topmost { WS_EX_TOPMOST } else { Default::default() };
     let pill_hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            pill_ex,
             pill_class,
             w!("DeskSwitch"),
             WS_POPUP,
@@ -2000,6 +2334,7 @@ fn main() {
         options_open: false,
         options_hover: OptHit::None,
         options_pos: (0, 0),
+        active_slider: ActiveSlider::None,
         dragging: false,
         drag_moved: false,
         drag_start_cursor: POINT::default(),
@@ -2008,8 +2343,11 @@ fn main() {
         seen_rustyfiles: rf_up,
         pill_visible,
         tick_count: 0,
+        last_popup_open_ms: 0,
         last_popup_close_ms: 0,
+        last_options_open_ms: 0,
         last_options_close_ms: 0,
+        prev_mouse_down: false,
     };
 
     render_pill(&state, Some(init_pos));
@@ -2017,6 +2355,7 @@ fn main() {
 
     if pill_visible {
         let _ = unsafe { ShowWindow(pill_hwnd, SW_SHOWNOACTIVATE) };
+        apply_zorder(pill_hwnd, init_topmost);
     }
 
     let mut msg = MSG::default();

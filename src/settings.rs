@@ -32,10 +32,18 @@ pub enum Orientation {
     Vertical,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub size: PillSize,
+    /// Continuous pill scale factor (`0.75..=1.60`). When absent in older configs, falls back to `size.scale()`.
+    pub scale: Option<f32>,
+    /// Pill background opacity percentage (`20..=100`).
+    pub opacity: u8,
+    /// When `false`, only the arrows and desktop badge icon are drawn with no card background/shadow.
+    pub show_background: bool,
+    /// Keeps the pill above other topmost windows (such as the Dock).
+    pub always_on_top: bool,
     pub orientation: Orientation,
     pub show_number: bool,
     pub show_arrows: bool,
@@ -47,10 +55,24 @@ pub struct Settings {
     pub y: Option<i32>,
 }
 
+impl Settings {
+    pub fn effective_scale(&self) -> f32 {
+        self.scale.unwrap_or_else(|| self.size.scale()).clamp(0.75, 1.60)
+    }
+
+    pub fn effective_opacity(&self) -> u8 {
+        self.opacity.clamp(20, 100)
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             size: PillSize::Medium,
+            scale: Some(1.0),
+            opacity: 97,
+            show_background: true,
+            always_on_top: true,
             orientation: Orientation::Horizontal,
             show_number: true,
             show_arrows: true,
@@ -104,6 +126,10 @@ mod tests {
         assert!(!s.exit_with_rustyfiles);
         assert!(s.show_number);
         assert!(s.show_arrows);
+        assert!(s.show_background);
+        assert!(s.always_on_top);
+        assert_eq!(s.effective_opacity(), 97);
+        assert_eq!(s.effective_scale(), 1.0);
         assert_eq!(s.size, PillSize::Medium);
         assert_eq!(s.orientation, Orientation::Horizontal);
     }

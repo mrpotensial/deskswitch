@@ -275,12 +275,15 @@ pub fn send(steps: &[KeyStep]) -> bool {
             if s.up {
                 flags |= KEYEVENTF_KEYUP.0;
             }
+            let scan = unsafe {
+                windows::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyW(s.vk as u32, windows::Win32::UI::Input::KeyboardAndMouse::MAPVK_VK_TO_VSC)
+            } as u16;
             INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
                         wVk: VIRTUAL_KEY(s.vk),
-                        wScan: 0,
+                        wScan: scan,
                         dwFlags: KEYBD_EVENT_FLAGS(flags),
                         time: 0,
                         dwExtraInfo: 0,
@@ -317,6 +320,8 @@ pub fn task_view() -> bool {
     ])
 }
 
+/// Switches to `target` from `current` on a background thread with a short settle delay
+/// so Windows processes the chord reliably even right after a popup closes.
 pub fn jump_to(current: usize, target: usize) {
     let delta = target as i32 - current as i32;
     let count = delta.unsigned_abs().min(32);
@@ -324,9 +329,11 @@ pub fn jump_to(current: usize, target: usize) {
         return;
     }
     std::thread::spawn(move || {
+        // Let any closing popup finish releasing focus so Explorer doesn't drop a single-step chord.
+        std::thread::sleep(Duration::from_millis(35));
         for i in 0..count {
             if i > 0 {
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(45));
             }
             if delta < 0 {
                 previous_desktop();
