@@ -320,15 +320,30 @@ pub fn task_view() -> bool {
     ])
 }
 
-/// Toggles Windows' client-area animations (`SPI_SETCLIENTAREAANIMATION`), which controls
-/// the virtual desktop slide transition as well as window animations. Takes effect immediately
-/// without administrator rights or a reboot.
+/// Toggles Windows' virtual desktop & window animations using both `SPI_SETANIMATION`
+/// (`ANIMATIONINFO.iMinAnimate`, which controls the virtual desktop slide transition on
+/// Windows 10/11) and `SPI_SETCLIENTAREAANIMATION`. Takes effect immediately without
+/// administrator rights or a reboot.
 pub fn set_windows_animations(enabled: bool) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
-        SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETCLIENTAREAANIMATION, SystemParametersInfoW,
+        ANIMATIONINFO, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETANIMATION,
+        SPI_SETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut anim = ANIMATIONINFO {
+        cbSize: size_of::<ANIMATIONINFO>() as u32,
+        iMinAnimate: if enabled { 1 } else { 0 },
+    };
+    let ok_anim = unsafe {
+        SystemParametersInfoW(
+            SPI_SETANIMATION,
+            size_of::<ANIMATIONINFO>() as u32,
+            Some(&mut anim as *mut ANIMATIONINFO as *mut core::ffi::c_void),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+        .is_ok()
     };
     let val: usize = if enabled { 1 } else { 0 };
-    unsafe {
+    let ok_client = unsafe {
         SystemParametersInfoW(
             SPI_SETCLIENTAREAANIMATION,
             0,
@@ -336,23 +351,8 @@ pub fn set_windows_animations(enabled: bool) -> bool {
             SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
         )
         .is_ok()
-    }
-}
-
-/// Reads whether Windows' client-area animations are currently enabled.
-pub fn windows_animations_enabled() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
-    let mut enabled: i32 = 1;
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some(&mut enabled as *mut i32 as *mut core::ffi::c_void),
-            Default::default(),
-        )
-        .is_ok()
     };
-    if ok { enabled != 0 } else { true }
+    ok_anim || ok_client
 }
 
 /// Switches to `target` from `current` on a background thread with a short settle delay
